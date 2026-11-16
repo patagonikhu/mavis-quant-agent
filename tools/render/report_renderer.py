@@ -847,31 +847,39 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     fb2_entry = fb2_slope_ok and (fb2_trend_up or fb2_trend_dn)
     rows.append("**Fallback 路径 2** (sub-event + 斜率, fallback1 不满足时启动):")
     rows.append("")
-    rows.append("| 条件 | 阈值 | 实际 | 满足 |")
+    rows.append("| 条件 | 阈值 | 实际 (公式 + 代入值 + 结果) | 满足 |")
     rows.append("|---|---|---|---|")
-    _sub_desc = f"{n_sub} 个 ({', '.join(_active[:6])}{'...' if len(_active) > 6 else ''})" if _active else f"{n_sub} 个"
-    rows.append(f"| 有 sub-event | ≥ 1 个 | 当前 {_sub_desc} | {_yn(n_sub >= 1)} |")
-    rows.append(f"| 60 {_u}斜率明显 (入口) | \\|slope_60\\| > 5 | `slope_60 = {slope_60:+.2f}%` | {_yn(fb2_slope_ok)} |")
+    _sub_names = f"{', '.join(_active[:6])}{'...' if len(_active) > 6 else ''}" if _active else "无"
+    # 2026-11-16 (用户: 「这里没有 实际 (公式 + 代入值 + 结果) 呀」):
+    #   这张表原来只有裸值 (`slope_60 = +6.40%`) → 跟同段的 fallback1 表 / 上面的
+    #   Accumulation 表信息层级不一致 (那两张都有公式 + 代入值 + 结果)。
+    #   现在统一成三段式: 公式 → 代入值 → 结果, 阈值跟在后面。
+    _c_sub_fb2 = f"`len(active_sub_events)`={n_sub} ({_sub_names}) (需 ≥1)"
+    _c_fb2_slope = f"{_c_slope_abs} (需 >5)"
+    _c_fb2_up = f"①{_c_trend_raw} (需 >5)<br>②{_c_slope_raw} (需 >5)"
+    _c_fb2_dn = f"①{_c_trend_raw} (需 <-5)<br>②{_c_slope_raw} (需 <-5)"
+    rows.append(f"| 有 sub-event | ≥ 1 个 | {_c_sub_fb2} | {_yn(n_sub >= 1)} |")
+    rows.append(f"| 60 {_u}斜率明显 (入口) | \\|slope_60\\| > 5 | {_c_fb2_slope} | {_yn(fb2_slope_ok)} |")
     # 2026-11-03 改渲染: 「30日趋势向上 / 向下」是 **互斥分支** (if/elif),
     #   原来两条都列出来, 未走的那条显示 ❌ 容易被读成「有条件没过」→
     #   误以为 fallback2 不成立。改成只渲染**实际走的那个分支**, 另一条注明「未走」。
     if fb2_trend_up:
         rows.append(f"| **30 {_u}趋势向上** (→ Markup 分支) | trend_30 > 5 且 slope_60 > 5 | "
-                    f"`trend_30 = {trend_30:+.2f}%`, `slope_60 = {slope_60:+.2f}%` | ✅ |")
+                    f"{_c_fb2_up} | ✅ |")
         rows.append(f"| 30 {_u}趋势向下 (→ Accumulation 分支) | trend_30 < -5 且 slope_60 < -5 | "
-                    f"`trend_30 = {trend_30:+.2f}%`, `slope_60 = {slope_60:+.2f}%` | ⬜ 未走 |")
+                    f"{_c_fb2_dn} | ⬜ 未走 |")
         fb2_result = "→ Markup"
     elif fb2_trend_dn:
         rows.append(f"| 30 {_u}趋势向上 (→ Markup 分支) | trend_30 > 5 且 slope_60 > 5 | "
-                    f"`trend_30 = {trend_30:+.2f}%`, `slope_60 = {slope_60:+.2f}%` | ⬜ 未走 |")
+                    f"{_c_fb2_up} | ⬜ 未走 |")
         rows.append(f"| **30 {_u}趋势向下** (→ Accumulation 分支) | trend_30 < -5 且 slope_60 < -5 | "
-                    f"`trend_30 = {trend_30:+.2f}%`, `slope_60 = {slope_60:+.2f}%` | ✅ |")
+                    f"{_c_fb2_dn} | ✅ |")
         fb2_result = "→ Accumulation"
     else:
         rows.append(f"| 30 {_u}趋势向上 (→ Markup 分支) | trend_30 > 5 且 slope_60 > 5 | "
-                    f"`trend_30 = {trend_30:+.2f}%`, `slope_60 = {slope_60:+.2f}%` | ⬜ 未走 |")
+                    f"{_c_fb2_up} | ⬜ 未走 |")
         rows.append(f"| 30 {_u}趋势向下 (→ Accumulation 分支) | trend_30 < -5 且 slope_60 < -5 | "
-                    f"`trend_30 = {trend_30:+.2f}%`, `slope_60 = {slope_60:+.2f}%` | ⬜ 未走 |")
+                    f"{_c_fb2_dn} | ⬜ 未走 |")
         fb2_result = "→ ?"
     rows.append(f"| **Fallback2 判定** | 入口 + 趋势方向 | `{fb2_result}` | {_yn(fb2_entry)} |")
     rows.append("")
