@@ -786,8 +786,12 @@ def main():
     lines.append(f"| └ loose 档 | 命中但市值位置不够 (行业位置见下表) | — | {len(hits)} → {len(loose_hits)} | **{len(loose_hits)}** |\n")
 
     if args.refresh and (existing or existing_loose):
+        # ⚠️ 2026-11-16 修: 排除本次「门槛清退」的票 —— 它们会被移到回收站,
+        #   留在留档表里 = md 列了目录里根本不存在的文件 (幻影行)。
+        #   (清退名单另见下方「## 门槛清退」段, 信息不丢)
         std_stale = sorted(c for c in existing
-                           if c not in strict_hit_codes and c not in loose_hit_codes)
+                           if c not in strict_hit_codes and c not in loose_hit_codes
+                           and c not in expel_codes)
         loose_stale = sorted(c for c in existing_loose
                              if c not in loose_hit_codes and c not in strict_hit_codes)
         if std_stale or loose_stale:
