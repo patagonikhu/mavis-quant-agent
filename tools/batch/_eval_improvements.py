@@ -42,8 +42,6 @@ HOLDINGS = {
     "002690": "美亚光电", "603387": "基蛋生物",
 }
 
-TOL = 0.90
-
 
 def ret_pct(closes, back):
     if len(closes) <= back or closes[-1 - back] <= 0:

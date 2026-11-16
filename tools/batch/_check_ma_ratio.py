@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 
 from tools.batch.wyckoff_a2m_scan import _load_all_klines, load_stock_basic
 from tools.factors.kline_arrays import build_kline_features
+from tools.factors.wyckoff.helpers import MA50_MA200_TOLERANCE
 
 HOLDINGS = [
     ("001219", "青岛食品"), ("603606", "东方电缆"), ("002415", "海康威视"),
@@ -81,13 +82,15 @@ def main():
     for label, rs in (("A→M 命中 (6 只)", a2m_rows), ("持仓 (11 只)", hold_rows)):
         if not rs:
             continue
-        n250 = sum(1 for r in rs if r[6] >= 90)
+        # 门槛读生产常量 (helpers.MA50_MA200_TOLERANCE), 别再写死 90
+        _tol_pct = MA50_MA200_TOLERANCE * 100
+        n250 = sum(1 for r in rs if r[6] >= _tol_pct)
         n200 = sum(1 for r in rs if r[7] > 100)
         print(f"\n{label}:")
-        print(f"  MA50 >= MA250*0.90 (生产容差口径): {n250}/{len(rs)} 只通过")
+        print(f"  MA50 >= MA250*{MA50_MA200_TOLERANCE:g} (生产容差口径): {n250}/{len(rs)} 只通过")
         print(f"  MA50 >  MA200        (WTA 严格口径):   {n200}/{len(rs)} 只通过")
         for r in rs:
-            if r[6] < 90 or r[7] <= 100:
+            if r[6] < _tol_pct or r[7] <= 100:
                 print(f"    ⚠️ {r[0]} {r[1]:8s} MA50/MA250={r[6]:6.1f}%  "
                       f"MA50/MA200={r[7]:6.1f}%")
 

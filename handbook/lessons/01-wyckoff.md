@@ -595,3 +595,71 @@ Type: fact
 
 apply when: 有人 (包括 LLM 自己) 提议放宽 `slope_60` 门槛 / 调 fallback2 参数时 —— 引用本条结论,
 不要重跑回测; 真要重跑: `bash tools/with_venv.sh python -m tools.batch._eval_fb2_slope` (~4 分钟)。
+
+---
+
+### MA50 容差口径收敛: 判定早就是共有的, **阈值计算**不是 (2026-11-16)
+
+**现象**: 用户看报告里的「MA50 ≥ MA250 × 0.9」, 问「好几个地方都在用呀, 应该是个共有的方法吧」。
+
+**审计结果** (改之前):
+
+| 环节 | 状态 |
+|---|---|
+| **判定** (谁算「够到」) | ✅ 已共用 `helpers._ma50_reached_ma200` —— stage_factor / markup_entry / report_renderer / 大部分 `_eval_*` 都走它 |
+| **阈值计算** (门槛是多少) | ❌ 两处各算一遍: `markup_entry.py` (`ma_long × 容差`) + `report_renderer.py` (`ma200 × 容差`) → 改容差时报告显示的门槛可能跟代码用的不是同一个 |
+| **eval 脚本** | ❌ `_eval_addline_only.py` 写死 `ma50 >= ma250 * 0.9`; `_eval_improvements.py` 有个没人用的 `TOL = 0.90` (死常量) |
+| **「MA 胶着 ≤ 8%」** | ❌ 8 硬编码在 `stage_factor.py` 判定里 + 报告文字里各一份 |
+| **default 参数** | ⚠️ `tolerance: float = MA50_MA200_TOLERANCE` 是 **def 时绑定** → 运行时改常量不生效 |
+
+**改法**:
+1. `helpers.ma50_reached_threshold(ma_long, tolerance=None)` —— 阈值**唯一算法**; 判定和展示都走它。
+2. `_ma50_reached_ma200(..., tolerance=None)` —— **调用时**读常量 (不再是 def 时绑定)。
+3. 「MA 胶着」也收敛: `ACCUM_MA_GAP_MAX_PCT = 8.0` + `ma50_long_gap_pct()` + `ma50_long_gap_ok()`。
+4. eval 脚本改调共用方法; 死常量 `TOL = 0.90` 删除; 注释里不再写死具体数值。
+
+**验收**: 重刷 4 份详报 (走该分支 / 不走 / 边界 / 换档) → **逐字节 diff 0 行** (重构不改任何数字);
+新增 `tests/unit/test_ma50_tolerance.py` 10 条 (含「判定路径不许再出现写死的容差」grep 断言)。
+
+**⛔ 通用教训**: **共用方法只做了一半 = 没共用**。
+判定共用但阈值各算 → 改参数时两边会漂; 「同一口径」要连**判定 + 阈值 + 展示**三段一起收。
+
+**⚠️ 附带坑**: `def f(x, tol=CONST)` 是 **def 时绑定** → 运行时改 `CONST` 不生效。
+要运行时可改 → `tol=None` + 调用时读常量。同理, 改常量后**旧 .pyc 可能被复用**
+(同长度 + 同一秒内改动 → mtime 秒级精度不够) → 测参数时先清 `__pycache__`。
+
+**apply when**: 任何「同一个阈值散在多处」的场景; 任何调参试验 (改常量 → 跑 → 量影响)。
+
+**相关代码:**
+- `tools/factors/wyckoff/helpers.py::ma50_reached_threshold` / `_ma50_reached_ma200` / `ACCUM_MA_GAP_MAX_PCT`
+- `tools/factors/wyckoff/detectors/markup_entry.py` (阈值走共用算法)
+- `tools/render/report_renderer.py` (展示走共用算法 + 共用常量)
+- `tests/unit/test_ma50_tolerance.py` (收敛回归测试)
+
+---
+
+### 容差 0.85 试验: 放宽不是「多抓票」, 是「提前抓」 (2026-11-16 实测)
+
+用户: 「MA50 ≥ MA250 × 0.9, 把 0.9 改成 0.85 试试」。
+
+**实测 (3615 只候选池, 数据 20261116)**:
+| 容差 | A→M 命中 | strict | loose |
+|---|---|---|---|
+| 0.90 (原) | 25 | 10 | 15 |
+| 0.85 (试) | 20 | 9 | 11 |
+
+**机制** (逐票诊断, 不是猜):
+- 容差放宽 → MA50 更早「够到」MA200 → **提前进 Markup** → 40 根窗口里 M 根数暴增
+  → V13 的「M 占比 < 10% (排除反复 M)」把它**反过来踢掉**。
+  例: 600694 大商股份 首个 M 从 20261113 提前到 **20260914 (60 天)**, M 数 2/40 → 35/40。
+- 反方向也有: 0.90 时末根还是 `?` 的边缘票, 0.85 提前进 M → 新命中
+  (002557 洽洽食品 / 600600 青岛啤酒 / 600970 中材国际, 都是 strict 档)。
+
+**结论**: 容差不是「宽严旋钮」, 是「**起点位置**旋钮」→ 命中数**非单调**。
+调容差必须实测命中集变化, 不能看阈值大小推断效果。
+
+**⚠️ 国电南瑞 600406 个案**: 日线进 M 时点**不变** (都是 20261116, 提前 0 天);
+变的是**周线 MarkupEntry 消失** (0.90 触发 4 次 0313/0320/0327/0403 → 0.85 触发 0 次)
+—— 容差放宽 → 金叉**提前** → 最近 10 根窗口内没有新的金叉 → 事件不触发。
+
+**apply when:** 调 `MA50_MA200_TOLERANCE` / `FB1_TREND30_MIN` / `MARKUP_ANGLE_MIN` 这类阈值时。

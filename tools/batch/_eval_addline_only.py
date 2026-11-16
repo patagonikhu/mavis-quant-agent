@@ -17,6 +17,7 @@ from tools.batch.wyckoff_a2m_scan import (
 from tools.factors.kline_arrays import build_kline_features
 from tools.factors.wyckoff.stage_factor import wyckoff_judge
 from tools.factors.wyckoff.detectors.sub_event_scanner import scan_sub_events
+from tools.factors.wyckoff.helpers import _ma50_reached_ma200
 
 
 def main():
@@ -73,7 +74,8 @@ def main():
         dev_ma200 = fv.get("dev_ma200", 0)
         ma50 = fv.get("ma50", 0)
         ma250 = arrs["ma_window"][i]
-        fb1 = bool(slope60 > 0 and dev_ma200 > -15 and ma50 >= ma250 * 0.9 and trend30 > -10)
+        fb1 = bool(slope60 > 0 and dev_ma200 > -15 and _ma50_reached_ma200(ma50, ma250)
+                   and trend30 > -10)
         # fallback2
         fb2 = bool(len(sub_set) >= 1 and (slope60 > 5 or slope60 < -5) and trend30 > 5)
         addline = bool(fv.get("dev_ma20", 0) > 5 and fv.get("pos_pct", 0) > 60

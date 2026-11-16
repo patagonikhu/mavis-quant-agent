@@ -40,6 +40,7 @@ from typing import Optional
 from tools.analysis.render_data import RenderData
 from tools.factors.wyckoff.helpers import (
     _ma50_reached_ma200, MA50_MA200_TOLERANCE, FB1_TREND30_MIN, MARKUP_ANGLE_MIN,
+    ACCUM_MA_GAP_MAX_PCT, ma50_reached_threshold, ma50_long_gap_pct,
     strength_label, strength_token,
 )
 
@@ -442,8 +443,9 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     #   ma200_gap  = Markup gap / above_ma200 的基准 (= 真 MA200, warm-up 退回 ma60)
     ma200_true = fv.get("ma200_true", 0)
     ma200_gap = fv.get("ma200_gap", ma200_true) or ma200_true
-    ma_gap = abs(ma50 - ma200) / ma200 * 100 if ma200 > 0 else 0
-    rows.append(f"| MA 胶着 (短期/长期均线接近) | \\|MA50-MA250\\|/MA250 ≤ 8% | `\\|{ma50:.2f} - {ma200:.2f}\\| / {ma200:.2f} × 100 = {ma_gap:.2f}%` | {_yn(accum_d.get('ma_gap_ok', False))} |")
+    ma_gap = ma50_long_gap_pct(ma50, ma200)
+    rows.append(f"| MA 胶着 (短期/长期均线接近) | \\|MA50-MA250\\|/MA250 ≤ {ACCUM_MA_GAP_MAX_PCT:g}% | "
+                f"`\\|{ma50:.2f} - {ma200:.2f}\\| / {ma200:.2f} × 100 = {ma_gap:.2f}%` | {_yn(accum_d.get('ma_gap_ok', False))} |")
     # 量能萎缩 (近期 N 日均量 / 基线 M 日均量 < 0.75)
     # 2026-10-19: 详报里直接显示窗口天数, 不再 "近期" / "参考" 含糊
     vol_recent_avg   = fv.get("vol_recent_avg", 0)
@@ -815,7 +817,7 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     rows.append(f"| MA250 偏离不深 | dev_ma200 > -15% | `(p/ma250-1)*100 = ({p:.2f}/{ma200:.2f}-1)*100 = {dev_ma200:+.2f}%` | {_yn(dev_ma200 > -15)} |")
     # MA50 接近 MA250 — 阈值必须用 MA50_MA200_TOLERANCE (代码实际用的值),
     #   不能写死 0.95 (容差调参后展示会跟代码对不上)
-    _ma50_thr = ma200 * MA50_MA200_TOLERANCE
+    _ma50_thr = ma50_reached_threshold(ma200)
     rows.append(f"| MA50 接近 MA250 | MA50 ≥ MA250 × {MA50_MA200_TOLERANCE} | "
                 f"`{ma50:.2f} ≥ {ma200:.2f} × {MA50_MA200_TOLERANCE} = {_ma50_thr:.2f}` | {_yn(_ma50_ma200_ok)} |")
     # 30 日不崩 — 3 步展开

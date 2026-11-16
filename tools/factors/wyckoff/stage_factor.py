@@ -13,6 +13,7 @@ v5.4 重写 (2026-07-28): 从 tools.wyckoff 拆过来, 跟 WyckoffTradingAgent 1
 """
 from tools.factors.wyckoff.helpers import (
     _ma50_reached_ma200, FB1_TREND30_MIN, MARKUP_ANGLE_MIN, stage_strength,
+    ma50_long_gap_ok,
 )
 
 
@@ -21,7 +22,7 @@ from tools.factors.wyckoff.helpers import (
 # ============================================================================
 #
 # 参考实现 (Layer 2.5) 的 4 条判据, 必须**全满足**:
-#   ① 当前 MA50 够到 MA200                           (0.90 容差, 见 _ma50_reached_ma200)
+#   ① 当前 MA50 够到 MA200                           (容差口径, 见 _ma50_reached_ma200)
 #   ② 近 lookback(=10) 日内发生过 MA50 上穿 MA200      (金叉, 同一容差口径)
 #   ③ 最近 confirm_days(=5) 日, MA50 连续够到 MA200   (同一容差口径)
 #   ④ MA50 近 5 日角度 >= 2.0%                        (markup_ma_angle_min)
@@ -29,9 +30,10 @@ from tools.factors.wyckoff.helpers import (
 # 与参考实现的差异 (有意为之, 已实测):
 #   - 参考实现跑在已过 L1/L2/L3 漏斗的池子上 (本身就是强过滤);
 #     本项目的 fallback2 是"主路径分数全 0 时的兜底", 地位不同。
-#   - 参考实现用严格 `MA50 > MA200`; 本项目统一用 0.90 容差
-#     (MA50 追到年线 90% 即算数), 口径集中定义在 helpers._ma50_reached_ma200
-#     (常量 MA50_MA200_TOLERANCE = 0.90)。
+#   - 参考实现用严格 `MA50 > MA200`; 本项目统一用**带容差**口径
+#     (MA50 追到年线的容差比例即算数), 口径集中定义在 helpers._ma50_reached_ma200
+#     (阈值算法 helpers.ma50_reached_threshold, 容差常量 MA50_MA200_TOLERANCE)。
+#     ⚠️ 注释里别再写死具体数值 —— 数值只有一个真源: 常量。
 #   - 所以这里做成**可开关的判定器**, 由 wyckoff_judge 统一调用,
 #     而不是替换掉整个评分体系。
 #
@@ -71,7 +73,7 @@ def detect_markup_entry(i, arrs):
     ma50 = ma50_arr[i]
     ma200 = ma200_arr[i]
 
-    # ① MA50 够到 MA200 (带 0.90 容差, 口径统一见 helpers._ma50_reached_ma200)
+    # ① MA50 够到 MA200 (带容差, 口径统一见 helpers._ma50_reached_ma200)
     ma50_gt = _ma50_reached_ma200(ma50, ma200)
 
     # ② 近 lookback 日内发生过 MA50 上穿 MA200 (同样用 0.95 容差口径)
@@ -233,7 +235,8 @@ def wyckoff_judge(i, arrs, sub_events, window, period_label):
         accum_base_low_ok = period_low > 0 and p <= period_low * 1.45
 
         if ma200 > 0:
-            accum_ma_gap_ok = abs(ma50 - ma200) / ma200 * 100 <= 8
+            # 「MA 胶着」口径统一在 helpers.ma50_long_gap_ok (上限 ACCUM_MA_GAP_MAX_PCT)
+            accum_ma_gap_ok = ma50_long_gap_ok(ma50, ma200)
 
         # 量比双窗: 长窗 20d/100d 优先, 短窗 10d/20d fallback (K 线 < 120 根)
         if i >= 120:

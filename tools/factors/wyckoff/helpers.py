@@ -121,6 +121,12 @@ def _creek_line(swing_high_points_list):
 #     m_ratio 撑破 10% 上限 → 被 V13 当成"反复 M"踢掉
 #   实测 300406 九强生物: tol=0.95 时 M数 3/40 (ratio 0.075) 过 V13,
 #   tol=0.90 时 15/40 (ratio 0.375) 被踢。
+#
+# 2026-11-16 (用户: 「MA50 ≥ MA250 × 0.9, 这个把 0.9 改成 0.85 试试」):
+#   试了 0.85 —— 放宽不是「多抓票」而是「提前抓」: MA50 更早够到 MA200 → 提前进 M
+#   → 40 根窗口里 M 根数暴增 → V13 的「M 占比 < 10%」把大部分票反过来踢掉。
+#   实测 (3615 只候选池, 数据 20261116): 命中 25 → 20 (strict 10 → 9), 掉 8 只 / 新增 3 只。
+#   容差仍取 **0.90** (0.85 的效果已量, 等用户拍板) —— 试跑值见下一条 commit。
 MA50_MA200_TOLERANCE = 0.90
 
 
@@ -341,13 +347,36 @@ def stage_strength(stage: str, channel: str) -> str:
     return "none"
 
 
+def ma50_reached_threshold(ma_long: float, tolerance: float | None = None) -> float:
+    """「MA50 够到年线」的阈值 —— **唯一算法** (ma_long × 容差)
+
+    2026-11-16 加: 原来 markup_entry.py / report_renderer.py 各算一遍
+    「ma_long × 容差」→ 改容差时两处可能不同步 (报告显示的门槛
+    跟代码实际用的门槛对不上)。现在阈值只有一个算法, 判定和展示都走它。
+
+    Args:
+        ma_long:   基准均线 (fallback1 传 window(250) 均线; MarkupEntry 传真 MA200)
+        tolerance: 容差; None = 用模块常量 MA50_MA200_TOLERANCE (**调用时**读)
+
+    Returns:
+        阈值 (ma_long × 容差)
+    """
+    tol = MA50_MA200_TOLERANCE if tolerance is None else tolerance
+    return ma_long * tol
+
+
 def _ma50_reached_ma200(ma50: float, ma200: float,
-                        tolerance: float = MA50_MA200_TOLERANCE) -> bool:
+                        tolerance: float | None = None) -> bool:
     """MA50 是否"够到" MA200 (带容差)
 
     判定: ma50 >= ma200 * tolerance
       - ma200 <= 0 (数据不足) → False
-      - tolerance 默认 0.90, 即 MA50 追到年线的 90% 就算数
+      - tolerance 默认 = 模块常量 MA50_MA200_TOLERANCE, 即 MA50 追到年线的
+        容差比例就算数 (阈值算法见 ma50_reached_threshold)
+
+    ⚠️ 2026-11-16 改: 原来写成 `tolerance: float = MA50_MA200_TOLERANCE`
+    —— 那是 **def 时绑定**, 运行时改常量不生效 (默认参数在函数定义时就固定了)。
+    现在改成 None + **调用时**读常量, 改容差立刻全局生效。
 
     ⚠️ 注意这是**放宽**口径, 跟 WyckoffTradingAgent Layer 2.5 的严格
        `MA50 > MA200` 不同。参考实现跑在已过 L1/L2/L3 漏斗的池子上 (本身就是强过滤),
@@ -357,7 +386,32 @@ def _ma50_reached_ma200(ma50: float, ma200: float,
     """
     if ma200 is None or ma50 is None or ma200 <= 0:
         return False
-    return ma50 >= ma200 * tolerance
+    return ma50 >= ma50_reached_threshold(ma200, tolerance)
+
+
+# 「MA 胶着」上限: |MA50 - MA250| / MA250 ≤ 8% (短期均线没甩开长期均线)
+#   2026-11-16 加: 原来 8 硬编码在 stage_factor.py 判定里 + 报告文字里各一份 →
+#   改阈值时两边容易不同步。现在常量 + 判定函数都在 helpers。
+ACCUM_MA_GAP_MAX_PCT = 8.0
+
+
+def ma50_long_gap_pct(ma50: float, ma_long: float) -> float:
+    """MA50 相对长均线的偏离% (|MA50 - MA250| / MA250 × 100)"""
+    if not ma_long or ma_long <= 0:
+        return 0.0
+    return abs(ma50 - ma_long) / ma_long * 100
+
+
+def ma50_long_gap_ok(ma50: float, ma_long: float,
+                     max_pct: float | None = None) -> bool:
+    """「MA 胶着」判定 (|MA50 - MA250| / MA250 ≤ ACCUM_MA_GAP_MAX_PCT)
+
+    基准缺失 (ma_long ≤ 0) → False (数据不足, 不算胶着)。
+    """
+    limit = ACCUM_MA_GAP_MAX_PCT if max_pct is None else max_pct
+    if not ma_long or ma_long <= 0:
+        return False
+    return ma50_long_gap_pct(ma50, ma_long) <= limit
 
 
 def _bias_200_exceeds_limit(closes, max_bias_200: float = 25.0,

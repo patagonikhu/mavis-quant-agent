@@ -11,15 +11,15 @@ detectors/markup_entry.py - MarkupEntry 主升浪起点 (跟 WyckoffTradingAgent
    (实测 688617: 只上穿 250 日线, 从未上穿真 200 日线, 却被判 True).
 
 2026-11-03 改 2: "MA50 是否够到 MA200" 统一走 helpers._ma50_reached_ma200
-   (0.90 容差, 常量 MA50_MA200_TOLERANCE), 跟 stage_factor.detect_markup_entry
+   (容差常量 MA50_MA200_TOLERANCE), 跟 stage_factor.detect_markup_entry
    保持同一口径 —— 两条路径原本用不同容差, 会给出互相矛盾的结论。
 
 2026-11-03 改 3: 拆出 markup_entry_conditions() —— 返回 4 条判据的**逐条结果**。
    报告渲染直接读它, 不再在 report_renderer 里手算一遍 (手算 = 两份实现必然漂移)。
    detect_markup_entry() 变成它的薄封装, 行为与改前 100% 等价。
 """
-from ..helpers import (MA50_MA200_TOLERANCE, _bias_200_exceeds_limit,
-                      _ma50_reached_ma200)
+from ..helpers import (_bias_200_exceeds_limit, _ma50_reached_ma200,
+                      ma50_reached_threshold)
 
 
 def markup_entry_conditions(c, i, ma_short_w=50, ma_long_w=200,
@@ -65,7 +65,7 @@ def markup_entry_conditions(c, i, ma_short_w=50, ma_long_w=200,
     res["ma50"] = ma_short
     res["ma200"] = ma_long
     res["ma50_5d_ago"] = ma50_5
-    res["ma50_thr"] = ma_long * MA50_MA200_TOLERANCE
+    res["ma50_thr"] = ma50_reached_threshold(ma_long)
 
     # ① MA50 够到 MA200 (带容差)
     res["ma50_reached"] = _ma50_reached_ma200(ma_short, ma_long)
