@@ -4,10 +4,12 @@
 旧逻辑把 514 次失败全记进 no_data 名单 → 30 天冷却 → 空调/冰洗/乳品/白酒 等
 132 个行业被误判成「申万没发这个指数」→ cache 永远缺 → 个股报告行业威科夫列全空。
 
-三条修复:
+四条修复:
   1. 批量返空 → 探针单拉 1 次判接口死活; 探针也空 → 整段跳过 (不单拉/不写名单)
   2. 单拉失败按 status 分类: EMPTY (接口健康时) = 真无数据; 其余 = 故障, 绝不记名单
   3. 无数据候选延后到循环结束统一提交; 接口不健康时一份都不写
+  4. **本地历史交叉验证**: 服务端应答 EMPTY 只说明"这次没给", 只有**本地也没有
+     历史 K 线**才能证明申万真没发过。本地有历史还拉空 = 服务端临时故障。
 """
 from __future__ import annotations
 
@@ -22,13 +24,27 @@ from tools.storage import store as ST
 # ============================================================
 
 def test_verdict_empty_healthy_is_no_data():
-    """接口健康时 EMPTY = 申万真没发这个指数 → 该记名单"""
+    """接口健康时 EMPTY + 本地无历史 = 申万真没发这个指数 → 该记名单"""
     assert S._sw_fetch_verdict("EMPTY", True) == "NO_DATA"
 
 
 def test_verdict_empty_unhealthy_is_skip():
     """接口本身不健康时的 EMPTY 不能当证据 → 不记名单"""
     assert S._sw_fetch_verdict("EMPTY", False) == "SKIP"
+
+
+def test_verdict_empty_with_local_history_is_transient():
+    """本地已有历史 K 线 + 服务端 EMPTY = 服务端临时故障 → 不记名单
+
+    ⚠️ 这是「真·无数据」的硬判据: 本地有历史说明以前拉到过, 现在拉不到
+    只能是服务端的问题, 记进名单 = 30 天冷却 → 该行业行业威科夫列整列消失。
+    """
+    assert S._sw_fetch_verdict("EMPTY", True, has_local_kline=True) == "TRANSIENT"
+
+
+def test_verdict_unhealthy_beats_local_history():
+    """接口不健康时, 不管本地有没有历史 → 都不能记名单"""
+    assert S._sw_fetch_verdict("EMPTY", False, has_local_kline=True) == "SKIP"
 
 
 @pytest.mark.parametrize("status", [
@@ -39,6 +55,7 @@ def test_verdict_fault_statuses_never_no_data(status):
     """故障类 status 一律不记名单 (记了 = 30 天冷却误伤真数据)"""
     assert S._sw_fetch_verdict(status, True) == "FAULT"
     assert S._sw_fetch_verdict(status, False) == "FAULT"
+    assert S._sw_fetch_verdict(status, True, has_local_kline=True) == "FAULT"
 
 
 # ============================================================
@@ -189,3 +206,54 @@ def test_empty_committed_when_api_healthy(sw_env, monkeypatch):
     S.action_sw_index(level="L2")
 
     assert sw_env["meta"]["no_data"], "接口健康时的 EMPTY 应记入无数据名单"
+
+
+# ============================================================
+# 3. 本地历史交叉验证 (2026-11-18 加)
+# ============================================================
+
+def test_empty_with_local_history_not_in_no_data(sw_env, monkeypatch):
+    """核心回归: 服务端 EMPTY 但本地有历史 → 不记名单 (服务端临时问题)
+
+    背景: 11-18 事故里 132 个「本地明明有历史」的行业被记进名单 →
+    30 天冷却 → 空调/冰洗/乳品/白酒 的行业威科夫列整列消失。
+    """
+    # 801013 本地有历史 (以前拉到过), 其余行业本地 0 行
+    monkeypatch.setattr(S, "_sw_index_local_ranges",
+                        lambda d: {"801013.SI": ("20200102", "20261117")})
+
+    def fake_sw_daily(ts_code="", **kw):
+        if not ts_code:
+            return ([{"ts_code": "801012.SI", "trade_date": "20261118", "close": 1.0,
+                      "pct_change": 0.1}], "OK")
+        return None, "EMPTY"
+
+    import tools.storage.sources.tushare as TSRC
+    monkeypatch.setattr(TSRC, "get_sw_daily", fake_sw_daily)
+
+    S.action_sw_index(level="L2")
+
+    no_data = sw_env["meta"]["no_data"]
+    assert "801013.SI" not in no_data, "本地有历史的行业被误记进名单 (30 天冷却会误伤真数据)"
+    assert "801014.SI" in no_data, "本地 0 行的行业应记名单 (申万真没发)"
+
+
+def test_no_data_entry_removed_when_local_data_appears(sw_env, monkeypatch):
+    """自愈: 名单里但本地已有数据 → 移出名单 (名单不能比数据还权威)"""
+    monkeypatch.setattr(S, "_sw_meta_load", lambda: {
+        "no_data": {"801013.SI": "20261101"}, "history_start": {}, "history_max": {}})
+    monkeypatch.setattr(S, "_sw_index_local_ranges",
+                        lambda d: {"801013.SI": ("20200102", "20261117")})
+
+    def fake_sw_daily(ts_code="", **kw):
+        if not ts_code:
+            return ([{"ts_code": "801012.SI", "trade_date": "20261118", "close": 1.0,
+                      "pct_change": 0.1}], "OK")
+        return None, "EMPTY"
+
+    import tools.storage.sources.tushare as TSRC
+    monkeypatch.setattr(TSRC, "get_sw_daily", fake_sw_daily)
+
+    S.action_sw_index(level="L2")
+
+    assert "801013.SI" not in sw_env["meta"]["no_data"], "本地已有数据却还留在名单里"

@@ -595,19 +595,33 @@ def _needed_l3_codes() -> set[str]:
     return out
 
 
-def _sw_fetch_verdict(status: str, api_ok: bool) -> str:
+def _sw_fetch_verdict(status: str, api_ok: bool, has_local_kline: bool = False) -> str:
     """单拉失败 → 怎么判定 (2026-11-18 加, 可单测)
 
     status = _safe_call 的返回值 (OK / EMPTY / TIMEOUT / RATE_LIMITED /
     NETWORK_ERROR / PERM_DENIED / TOKEN_MISSING / EXCEPTION_*)
 
+    has_local_kline = 本地 sw_index/kline 里这个行业**已有历史 K 线**
+        → 说明「以前拉到过, 现在拉不到」= 服务端临时问题, 不是「申万没发这个指数」
+
+    ⚠️ 本地历史是「真·无数据」的**硬判据** (2026-11-18 加):
+      服务端应答 EMPTY 只说明"这次没给", 只有**本地也没有历史**才能证明
+      申万压根没发过这个指数。本地有历史还拉空 → 是服务端临时故障,
+      记进名单 = 30 天冷却 → 这个行业的行业威科夫列整列消失。
+
     Returns:
-        "NO_DATA" — 记入无数据名单 (接口健康时服务端正常应答但无数据 = 申万真没发这个指数)
-        "FAULT"   — 接口故障, **绝不记名单** (记了就是 30 天冷却 → 真数据永久缺失)
-        "SKIP"    — 暂不记 (接口本身不健康时的 EMPTY, 不能当证据)
+        "NO_DATA"   — 记入无数据名单 (接口健康 + 服务端应答无数据 + 本地也无历史
+                       → 申万真没发这个指数)
+        "TRANSIENT" — 不记名单 (本地有历史 → 服务端临时问题, 下次再试)
+        "SKIP"      — 暂不记 (接口本身不健康时的 EMPTY, 不能当证据)
+        "FAULT"     — 接口故障, **绝不记名单** (记了就是 30 天冷却 → 真数据永久缺失)
     """
     if status == "EMPTY":
-        return "NO_DATA" if api_ok else "SKIP"
+        if not api_ok:
+            return "SKIP"
+        if has_local_kline:
+            return "TRANSIENT"
+        return "NO_DATA"
     return "FAULT"
 
 
@@ -874,11 +888,18 @@ def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> in
                 #   EMPTY = 服务端正常应答但无数据 → 在接口健康时才算「真无数据」;
                 #   其余 (TIMEOUT / RATE_LIMITED / NETWORK_ERROR / TOKEN_MISSING ...)
                 #   一律是故障, **绝不记入名单** (记了就是 30 天冷却 → 真数据永久缺失)。
-                _verdict = _sw_fetch_verdict(status, api_ok)
+                # ⚠️ 2026-11-18 加: 再加一层**本地历史交叉验证** ——
+                #   本地已有这个行业的 K 线 → 以前拉到过, 现在拉空 = 服务端临时故障,
+                #   同样不记名单 (只有"服务端没给 + 本地也没有"才是申万真没发)。
+                _verdict = _sw_fetch_verdict(status, api_ok,
+                                             has_local_kline=code in local_range)
                 if _verdict == "NO_DATA":
                     fault_streak = 0
                     no_data_candidates[code] = today
-                    print(f"    ⚠️ {code} 无数据 (EMPTY) → 记入无数据名单")
+                    print(f"    ⚠️ {code} 无数据 (EMPTY, 本地也无历史) → 申万真没发, 记入无数据名单")
+                elif _verdict == "TRANSIENT":
+                    fault_streak = 0
+                    print(f"    ⚠️ {code} 无数据 (EMPTY, 但本地有历史) → 服务端临时问题, 不记名单")
                 elif _verdict == "SKIP":
                     fault_streak = 0
                     print(f"    ⚠️ {code} 无数据 (EMPTY) → 接口不健康, 本轮不记名单")
@@ -894,11 +915,14 @@ def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> in
             rows = [r for r in rows
                     if str(r.get("trade_date", "")) >= SW_INDEX_HISTORY_START]
             if not rows:
-                if api_ok:
+                # 裁剪后为空 = 服务端只给了 2019-11-13 之前的老数据 (我们只要 7 年窗口)
+                #   → 本地也没历史 = 这个指数在窗口内申万真没发 → 记名单;
+                #   → 本地有历史 = 本地那份才是有效数据, 不动名单。
+                if api_ok and code not in local_range:
                     no_data_candidates[code] = today
-                    print(f"    ⚠️ {code} 无数据 (裁剪后为空) → 记入无数据名单")
+                    print(f"    ⚠️ {code} 无数据 (裁剪后为空, 本地也无历史) → 申万真没发, 记入无数据名单")
                 else:
-                    print(f"    ⚠️ {code} 无数据 (裁剪后为空) → 接口不健康, 本轮不记名单")
+                    print(f"    ⚠️ {code} 无数据 (裁剪后为空) → 本轮不记名单")
                 continue
         fault_streak = 0
         for r in rows:

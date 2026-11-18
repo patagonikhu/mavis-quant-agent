@@ -2742,6 +2742,23 @@ def main():
     print_status_report()
 
 
+def _sw_no_data_confirmed_count() -> int:
+    """无数据名单里的行业条数 (已确认申万不发这个指数)
+
+    名单真源 = `data/history/sw_index/sw_index_meta.json` 的 `no_data` 段
+    (由 /t-sync-data 写, 这里只读)。读不到就返回 0, 不让状态报告挂掉。
+    """
+    import json
+    try:
+        p = SW_INDEX_HISTORY_DIR / "sw_index_meta.json"
+        if not p.exists():
+            return 0
+        meta = json.loads(p.read_text(encoding="utf-8"))
+        return len(meta.get("no_data") or {})
+    except Exception:
+        return 0
+
+
 def print_industry_wyckoff_cache_summary(kline_max: str = "") -> None:
     """行业威科夫 cache 概况 (2026-11-12 加, 用户要求"跑完要总结 cache 的信息")
 
@@ -2782,7 +2799,13 @@ def print_industry_wyckoff_cache_summary(kline_max: str = "") -> None:
     n_missing_ind = max(0, n_catalog - s["industries"]) if n_catalog else 0
     ind_note = f" / 分类表 {n_catalog} 个"
     if n_missing_ind:
-        ind_note += f" → {n_missing_ind} 个申万没发数据 (在无数据名单里)"
+        # ⚠️ 2026-11-18 修: 旧文案一律说「N 个申万没发数据 (在无数据名单里)」——
+        #   但 N = 分类表数 - cache 行业数, 里面混着「名单里已确认没发」和
+        #   「本地还没拉到/还没探测过」两类, 写成「都在名单里」是假的
+        #   (实测 N=175 而名单只有 37 条)。两类分开报, 不误导用户。
+        n_confirmed = _sw_no_data_confirmed_count()
+        ind_note += (f" → {n_missing_ind} 个本地无数据"
+                     f" (其中 {n_confirmed} 个已确认申万不发, 其余待探测)")
 
     # 时间段跨度
     span = ""
