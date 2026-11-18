@@ -27,6 +27,61 @@ from pathlib import Path
 from tools.storage.store import DataStore
 
 
+# 数据陈旧门槛 (2026-11-18 加): 退市 / 长期停牌票
+#   成因链: stock_basic 用 list_status="L" 只拉**在市**票 → 退市票不在建档里
+#   → K 线增量 (候选池来自 daily parquet, 含退市票) 永远拉不到它
+#   → 它的最后一根 K 线**冻结在退市日**。
+#   但 V13 只看「该票自己最后一根 K 线 stage == Markup」→ 拿几个月前那根判 A→M
+#   → 混进命中集 (实测 603056: K 线冻结在 20260120, 名字/财务/行业全缺)。
+#   实测落后交易日分布 (2026-11-18, 5819 只): 落后 0 天→5573 / 1→3 / 3→1 / 4→2 /
+#   5→1 / 7→1 / 15→1 / 37→3 / 60+→230 —— 落后 ≤ 15 天是正常停牌, ≥ 37 天是退市,
+#   两档之间是干净断层 → 门槛取中间值 20。
+STALE_MAX_DAYS = 20
+
+
+def _filter_stale_data(codes: list[str],
+                       max_stale_days: int = STALE_MAX_DAYS) -> tuple[list[str], int]:
+    """剔除「最后一根 K 线落后太多交易日」的票 (退市 / 长期停牌)
+
+    判据: 该票最后一根 K 线距离**全市场最新交易日**落后几个交易日。
+    落后 > max_stale_days → 数据陈旧 → 剔除 (不参与扫描, 也不该进命中集)。
+
+    ⚠️ 跟 exclude-st / exclude-loss 的区别: 那两个剔的是**基本面/风险**,
+      这个剔的是**数据有效性** —— 不是"这票不好", 而是"这票已经不是现在的票了"。
+
+    Returns:
+        (保留的 codes, 被剔数量)
+    """
+    if not codes:
+        return [], 0
+    df = duckdb.execute("""
+        SELECT ts_code, max(trade_date) AS last_date
+        FROM read_parquet('data/history/daily/*.parquet')
+        GROUP BY 1
+    """).fetchdf()
+    # 最近 N 个交易日当日历 (够算落后天数就行; 超出范围的一律当陈旧)
+    calendar_window_days = max(60, max_stale_days + 10)
+    recent_trade_dates = duckdb.execute(f"""
+        SELECT DISTINCT trade_date FROM read_parquet('data/history/daily/*.parquet')
+        ORDER BY trade_date DESC LIMIT {calendar_window_days}
+    """).fetchdf()["trade_date"].astype(str).tolist()
+    stale_days_of = {d: i for i, d in enumerate(recent_trade_dates)}
+    last_of = dict(zip(df["ts_code"].astype(str), df["last_date"].astype(str)))
+    kept: list[str] = []
+    dropped = 0
+    for c in codes:
+        d = (last_of.get(f"{c}.SZ") or last_of.get(f"{c}.SH")
+             or last_of.get(f"{c}.BJ"))
+        # 日历窗口外 = 至少落后 calendar_window_days 个交易日 (窗口比门槛大 → 必然超门槛)
+        stale_days = (stale_days_of.get(d, calendar_window_days)
+                      if d else calendar_window_days)
+        if stale_days > max_stale_days:
+            dropped += 1
+        else:
+            kept.append(c)
+    return kept, dropped
+
+
 def _filter_by_st(codes: list[str]) -> list[str]:
     """排除 ST/*ST 股 (退市风险)。"""
     if not codes:
@@ -242,6 +297,11 @@ def _hit_row(r: dict, basic: dict, args) -> str:
 
     2026-11-12 换口径: 原来的「差在哪」(PE/质量/杠杆) 列 → 换成**行业位置**
     (行业内市值排名 + 分位)。两档同一张表同一列, 都能看位置差在哪。
+
+    ⚠️ 2026-11-18 修: 第一列「转变天数 T-N」是**错的** —— trans_idx 是
+      「40 根判定窗口内的位置索引」(T-37 = 转折那根在窗口里排第 37), 不是天数。
+      读成「37 天前」会以为是很久以前的信号, 实际是 2 根前 (当天最鲜活)。
+      改成「转变距今(根)」: 距今几根 K 线, 0 = 当天刚转 M。
     """
     code = r['code']
     pos = r.get("ind_pos") or {}
@@ -252,6 +312,9 @@ def _hit_row(r: dict, basic: dict, args) -> str:
     pe, pe_ttm = r.get('pe'), r.get('pe_ttm')
     pe_s = f"{pe:.1f}" if isinstance(pe, (int, float)) else "—"
     pe_ttm_s = f"{pe_ttm:.1f}" if isinstance(pe_ttm, (int, float)) else "—"
+    # 距今几根 K 线 (trans_stages 恒为 40 根判定窗口 → 39 - trans_idx)
+    bars_since = max(0, len(r['trans_stages']) - 1 - r['trans_idx'])
+    trans_s = "当日" if bars_since == 0 else f"{bars_since}根前"
     if pos:
         rank = pos.get("market_value_rank")
         total = pos.get("market_value_rank_total")
@@ -265,7 +328,7 @@ def _hit_row(r: dict, basic: dict, args) -> str:
             pos_s += " · 流通 —"
     else:
         pos_s = "—"   # 不在 SW2021 成分表 / 窗口末日没市值 → 判定不了
-    return (f"| **T-{r['trans_idx']}** | `{code}` | {name} | {industry} | "
+    return (f"| {trans_s} | `{code}` | {name} | {industry} | "
             f"{r['trans_date']} | ¥{r['trans_close']:.2f} | ¥{r['last_close']:.2f} | "
             f"{chg:+.1f}% | {pos_s} | {pe_s} | {pe_ttm_s} | {stages_str} |")
 
@@ -401,6 +464,12 @@ def _print_effective_conditions(args) -> None:
     else:
         fin_desc = "✅ ON  剔除亏损股 (PE_TTM 缺失/<=0)"
 
+    if args.include_stale:
+        stale_desc = "❌ OFF (--include-stale 显式包含数据陈旧的票)"
+    else:
+        stale_desc = (f"✅ ON  剔数据陈旧 (最后K线落后全市场最新交易日 "
+                      f"> {STALE_MAX_DAYS} 交易日 = 退市/长期停牌)")
+
     print("\n" + "=" * 72)
     print("  本次运行生效条件 (Effective Conditions)")
     print("=" * 72)
@@ -412,11 +481,12 @@ def _print_effective_conditions(args) -> None:
     print(f"\n  【公共前置】(候选池阶段, 两档都生效)")
     print(f"    1. exclude-st        : {st_desc}")
     print(f"    2. exclude-loss      : {fin_desc}")
+    print(f"    3. exclude-stale     : {stale_desc}")
 
     print(f"\n  【strict 档门槛】(命中后分档用, 不满足 → 进 loose 档)")
-    print(f"    3. industry-pos-rank  : {pos_desc}")
-    print(f"    4. 行业位置口径        : SW2021 **三级**行业 · 总市值 + 流通市值 双排名 · 窗口 120 交易日 (同报告 🏆行业地位)")
-    print(f"    5. PE / 质量 / 杠杆    : 仅展示, 不参与分档 (2026-11-12 起整档作废)")
+    print(f"    4. industry-pos-rank  : {pos_desc}")
+    print(f"    5. 行业位置口径        : SW2021 **三级**行业 · 总市值 + 流通市值 双排名 · 窗口 120 交易日 (同报告 🏆行业地位)")
+    print(f"    6. PE / 质量 / 杠杆    : 仅展示, 不参与分档 (2026-11-12 起整档作废)")
 
     tier_desc = {"strict": "只输出 strict 档", "loose": "只输出 loose 档",
                  "both": "两档都输出"}[args.tier]
@@ -496,6 +566,11 @@ def main():
                     help="排除 ST/*ST 股 (默认 True)")
     ap.add_argument("--include-st", action="store_true",
                     help="包含 ST/*ST 股 (覆盖 --exclude-st)")
+    ap.add_argument("--exclude-stale", action="store_true", default=True,
+                    help="排除数据陈旧的票 (最后一根 K 线落后全市场最新交易日 > 20 个交易日, "
+                         "即退市/长期停牌) — 公共前置, 默认 True")
+    ap.add_argument("--include-stale", action="store_true",
+                    help="包含数据陈旧的票 (覆盖 --exclude-stale)")
     ap.add_argument("--industry-pos-rank", type=int, default=None,
                     help="strict 档门槛: 行业内**总市值名次**和**流通市值名次**的共同上限 "
                          "(两个都要 ≤ 该名 → strict; 0=不限, 默认取 FILTER_TIERS = 3 "
@@ -595,7 +670,21 @@ def main():
             print("❌ 亏损股过滤后无代码可跑", file=sys.stderr)
             sys.exit(1)
 
-    funnel.append(("step3 wyckoff_a2m 扫描", f"lookback={args.lookback}", len(codes), len(codes)))
+    # 公共前置③: 剔数据陈旧的票 (退市 / 长期停牌 → 最后一根 K 线冻结在退市日)
+    if args.exclude_stale and not args.include_stale:
+        before_n = len(codes)
+        kept, _dropped = _filter_stale_data(codes)
+        print(f"  exclude-stale (数据陈旧 退市/长期停牌): {before_n} → {len(kept)} 票",
+              flush=True)
+        funnel.append(("step3 exclude-stale",
+                       f"最后K线落后 > {STALE_MAX_DAYS} 交易日",
+                       before_n, len(kept)))
+        codes = kept
+        if not codes:
+            print("❌ 陈旧数据过滤后无代码可跑", file=sys.stderr)
+            sys.exit(1)
+
+    funnel.append(("step4 wyckoff_a2m 扫描", f"lookback={args.lookback}", len(codes), len(codes)))
 
     basic = load_stock_basic()
     print(f"=== Wyckoff A→M 扫描 (scope: {scope}, lookback: {args.lookback}) ===")
@@ -654,7 +743,9 @@ def main():
     elapsed = time.time() - t0
     print(f"\n=== 完成 {len(hits)}/{len(codes)} 命中 ({len(errors)} errors), {elapsed:.1f}s ===\n")
 
-    hits.sort(key=lambda x: (x['trans_idx'], x['code']))
+    # ⚠️ 2026-11-18 改: 按 trans_idx **降序** → 「距今根数」升序 → 当天刚转 M 的排最前
+    #   (原来升序, 配「转变天数」表头读起来是「最旧的在前」, 实际 trans_idx 越大越新鲜)
+    hits.sort(key=lambda x: (-x['trans_idx'], x['code']))
 
     # ── 分档: strict (行业内市值名次 ≤ N) vs loose (其余, 两档互斥) ──
     #   2026-11-12 换口径: 原来的 PE/质量/杠杆 三闸整档作废, 改用**市值位置**
@@ -770,8 +861,9 @@ def main():
         _thr_desc = "OFF (不限)"
     lines.append(f"| ① exclude-st (公共前置) | {'ON (排除 ST/*ST)' if (args.exclude_st and not args.include_st) else 'OFF'} |")
     lines.append(f"| ② exclude-loss (公共前置) | {'ON (剔亏损股 PE_TTM 缺失)' if (args.exclude_loss and not args.include_loss) else 'OFF'} |")
-    lines.append(f"| ③ 行业市值位置 (strict 门槛) | {_thr_desc} |")
-    lines.append(f"| ④ 行业位置口径 | SW2021 **三级**行业 · 总市值 + 流通市值 双排名 · 窗口 120 交易日 (同报告 🏆行业地位) |")
+    lines.append(f"| ③ exclude-stale (公共前置) | {'ON (剔数据陈旧: 最后K线落后 > ' + str(STALE_MAX_DAYS) + ' 交易日 = 退市/长期停牌)' if (args.exclude_stale and not args.include_stale) else 'OFF'} |")
+    lines.append(f"| ④ 行业市值位置 (strict 门槛) | {_thr_desc} |")
+    lines.append(f"| ⑤ 行业位置口径 | SW2021 **三级**行业 · 总市值 + 流通市值 双排名 · 窗口 120 交易日 (同报告 🏆行业地位) |")
     lines.append(f"| 输出档位 | {args.tier} ({'两档都出' if args.tier == 'both' else ('只 strict' if args.tier == 'strict' else '只 loose')}) |")
     lines.append(f"| V13 严判 | 当前 M + 最近 40 根 M 占比<10% + 转折在 lookback 根内 + 单日涨跌<20% + K线≥11根 |")
     lines.append("")
@@ -808,7 +900,7 @@ def main():
 
     if hits:
         lines.append("## 命中清单\n")
-        _hdr = ("| 转变天数 | 代码 | 名称 | 行业 | 转变日 | 转变价 | 当前价 | 涨幅% | "
+        _hdr = ("| 转变距今 | 代码 | 名称 | 行业 | 转变日 | 转变价 | 当前价 | 涨幅% | "
                 "行业位置 (总市值/流通市值 名次) | PE | PE_TTM | 阶段序列 |")
         _sep = "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
         if args.tier in ("strict", "both"):

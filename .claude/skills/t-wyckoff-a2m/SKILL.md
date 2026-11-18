@@ -38,7 +38,7 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 ```
 
 > **默认 = strict + loose 两档都跑** (2026-11-10 用户明确要求, 代码里 `DEFAULT_TIER` 常量 + 回归测试锁住):
-> 公共前置 `exclude-st` → `exclude-loss` (剔亏损股) → V13 严判扫描 → 命中后按**行业内市值名次**分档。
+> 公共前置 `exclude-st` → `exclude-loss` (剔亏损股) → `exclude-stale` (剔数据陈旧) → V13 严判扫描 → 命中后按**行业内市值名次**分档。
 > **strict** = 行业内**总市值名次** ≤ **3** **且** **流通市值名次** ≤ **3** (两个口径都要行业**前三名**); **loose** = 命中 A→M 但不满足这两个名次。
 > ⚠️ 2026-11-13 换口径: 分位 → **名次** (分位是相对口径, 门槛含义随行业规模漂移; 名次是绝对口径)。
 > ⚠️ 2026-11-16 再加一道: 流通市值名次也要 ≤ 3 (用户: 「流通市值也要前三才行」) —— 总市值第一但流通盘小的票 (国有大行 / 大额限售股) 不是真龙头。
@@ -47,7 +47,7 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 > 任何 flag 关/换门槛都用 `--help` 看当前默认 + 含义,不要凭记忆。
 
 > 📋 **每次跑开头会自动打印「本次运行生效条件」** (2026-10-29 加):
-> scope / lookback / 公共前置 2 步 + strict 档门槛 (总市值/流通市值名次上限) / 行业位置口径 / V13 严判 5 条 / 输出档位,
+> scope / lookback / 公共前置 3 步 + strict 档门槛 (总市值/流通市值名次上限) / 行业位置口径 / V13 严判 5 条 / 输出档位,
 > 全部直接读 `args` 打印 —— 这是**唯一可靠的条件来源**, 因为下面的表格是手写的, 会漂移。
 > 用户问"现在的条件是啥"→ 看这段打印, 不要背文档。
 > 同样一份条件也会写进 `docs/wyckoff-a2m.md` 头部的「本次生效条件」表, 便于事后追溯。
@@ -58,19 +58,32 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 
 | 步 | 过滤 | 默认 | 剩余 (2026-11-10 实测) |
 |---|---|---|---|
-| 0 | 原始候选 (全市场) | — | 5459 |
-| 1 | `exclude-st` ST/*ST | 开 | 5265 |
-| 2 | `exclude-loss` 亏损股 (PE_TTM 算不出 = TTM 亏损) | 开 | 3610 |
-| 3 | V13 严判 A→M | lookback=5 | **30 命中** (15s, 8 进程并行) |
+| 0 | 原始候选 (全市场) | — | 5460 |
+| 1 | `exclude-st` ST/*ST | 开 | 5266 |
+| 2 | `exclude-loss` 亏损股 (PE_TTM 算不出 = TTM 亏损) | 开 | 3621 |
+| 3 | `exclude-stale` 数据陈旧 (最后K线落后全市场最新交易日 > 20 个交易日 = 退市/长期停牌) | 开 | 3394 |
+| 4 | V13 严判 A→M | lookback=5 | **24 命中** (17s, 8 进程并行) |
+
+> ⚠️ **`exclude-stale` 剔的不是"坏票", 是"已经不是现在的票"** (2026-11-18 加):
+> `stock_basic` 用 `list_status="L"` 只拉**在市**票 → 退市票不在建档里 → K 线增量永远拉不到它
+> → 它的最后一根 K 线**冻结在退市日**。但 V13 只看「该票自己最后一根 K 线 stage == Markup」
+> → 拿几个月前那根判 A→M → 混进命中集 (实测 603056: K 线冻结在 20260120, 名字/财务/行业全缺)。
+> 门槛 20 个交易日 = 实测分布里 lag ≤ 15 (正常停牌) 与 ≥ 37 (退市) 之间的干净断层。
+> 关掉用 `--include-stale`。
 
 **命中后分档** (两档互斥, 一只票只进一档):
 
-| 档 | 定义 | 命中 (2026-11-11 实测) |
+| 档 | 定义 | 命中 (2026-11-18 实测) |
 |---|---|---|
-| **strict** | **行业内总市值名次 ≤ 3 且 流通市值名次 ≤ 3** (两个口径都要行业**前三名**, SW2021 **三级**行业 · 120 交易日窗口) | 3 |
-| **loose** | 命中 A→M 但不在行业前三名 (含**判定不了位置**的票: 不在成分表 / 窗口末日无市值) | 9 |
+| **strict** | **行业内总市值名次 ≤ 3 且 流通市值名次 ≤ 3** (两个口径都要行业**前三名**, SW2021 **三级**行业 · 120 交易日窗口) | 13 |
+| **loose** | 命中 A→M 但不在行业前三名 (含**判定不了位置**的票: 不在成分表 / 窗口末日无市值) | 11 |
 
-> 实测 (2026-11-13, 12 只命中): strict 3 只 / loose 9 只 / 1 只判定不了位置。
+> 实测 (2026-11-18, 24 只命中): strict 13 只 / loose 11 只。
+
+> 📋 **命中表第一列是「转变距今(根)」, 不是天数** (2026-11-18 改):
+> 「当日」= 最后一根 K 线当天就转 M (最新), 「2根前」= 2 根前转。
+> 排序按距今根数**升序** → 当天刚启动的排最前。
+> (旧口径写「转变天数 T-37」是错的 —— 那是 40 根判定窗口内的位置索引, 读成 37 天前会误判成陈年旧闻)
 
 > ⚠️ **为什么门槛放命中后而不是候选池**: 放前面 loose 栏永远是空的 ——
 > 被门槛剔掉的票压根不会被扫到, 分不出「命中了但位置不够」这一批。
@@ -141,7 +154,7 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 
 ## 跑流程
 
-1. **step 1 — 扫描**: 全市场过公共前置 (`_filter_by_st` → `DataStore.filter_codes_by_finance` 剔亏损) → V13 严判 (`tools/batch/wyckoff_a2m_scan.py::_process_one`) → 命中后按**行业内总市值名次 + 流通市值名次**分 strict / loose 两档,复用 AnalysisEngine + compute_factor_history,跟 `/t-analyze` 100% 一致
+1. **step 1 — 扫描**: 全市场过公共前置 (`_filter_by_st` → `DataStore.filter_codes_by_finance` 剔亏损 → `_filter_stale_data` 剔数据陈旧) → V13 严判 (`tools/batch/wyckoff_a2m_scan.py::_process_one`) → 命中后按**行业内总市值名次 + 流通市值名次**分 strict / loose 两档,复用 AnalysisEngine + compute_factor_history,跟 `/t-analyze` 100% 一致
 2. **step 2 — 详报**: 命中后逐只跑 `/t-analyze <code>` (默认前 100, 0=全部),按档位落**两个独立目录**:
    - strict 档 → `docs/wyckoff-a2m/` (`--report-subdir`)
    - loose 档 → `docs/wyckoff-a2m-loose/` (`--loose-report-subdir`, 默认 `<report-subdir>-loose`)
@@ -206,7 +219,7 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 ## 数据特性 (这是必须知道的)
 
 - **0 网络**, 走 duckdb daily parquet
-- 全市场 **15s** (2026-11-10 改并行后实测 3610 票扫描), 5459 → ST 排 → 亏损排 → **3607 票** → 命中 30 只 → 分 strict / loose 两档
+- 全市场 **17s** (2026-11-18 实测 3394 票扫描), 5460 → ST 排 → 亏损排 → 陈旧排 → **3394 票** → 命中 24 只 → 分 strict / loose 两档
 - **扫描阶段走 mp.spawn 并行** (`--scan-workers`, 默认 8): `scan_sub_events` 是纯 Python 循环, **ThreadPool 无效 (GIL), mp.spawn 能绕开**
   → 实测 串行 104s → 8 进程 15s (**6.8x**), 命中集合逐只比对**零差异**
 - **详报阶段 6s** (90 份, 12 worker): 靠修掉 `DataStore.get_market_cap_near_dates` 的全市场读

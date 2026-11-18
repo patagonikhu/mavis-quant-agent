@@ -165,7 +165,10 @@ def _section_industry_position(data: RenderData) -> str:
     """
     pos = getattr(data, "industry_position", None)
     if not pos:
-        return "> **行业地位:** ❌ 无行业数据 (ETF / 未建档 / 行业市值缺失)\n"
+        # ⚠️ 2026-11-18 修: 这里原来多带一个尾部 "\n" (正常路径走 "\n".join(lines), 不带)
+        #   → 空段渲染出 **3 个连续空行** → linter 报「渲染时空行未清理」。
+        #   (实测 002352 顺丰控股: stk_factor 20261117 半拉日 → 行业位置判不出来 → 命中)
+        return "> **行业地位:** ❌ 无行业数据 (ETF / 未建档 / 行业市值缺失)"
 
     industry = pos.get("industry", "—")
     peer_total = pos.get("peer_total", 0)
