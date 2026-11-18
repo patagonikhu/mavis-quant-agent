@@ -85,6 +85,26 @@ def industry_of_stock(ts_code: str, level: str = INDUSTRY_LEVEL) -> str | None:
 _MISS_WARNED = False
 
 
+def _sw_published_industries() -> set[str]:
+    """申万**确实没发数据**的行业名单 (只读 meta.json)
+
+    ⚠️ 2026-11-18 加: 用来区分两种「行业威科夫列显示「—」」的原因 ——
+      - 在名单里 = 申万服务端就没发这个指数 (数据源限制) → 再跑 sync 也补不上;
+      - 不在名单里 = 单纯没同步到本地 → 跑 sync 能补上。
+      旧文案一律说「跑 sync 补齐」, 对前者是误导 (2026-11-18 事故: 132 个行业被误记进名单)。
+    """
+    try:
+        import json
+        from pathlib import Path
+        p = Path("data/history/sw_index/sw_index_meta.json")
+        if not p.exists():
+            return set()
+        meta = json.loads(p.read_text(encoding="utf-8"))
+        return set((meta.get("no_data") or {}).keys())
+    except Exception:
+        return set()
+
+
 def _warn_miss_once(n_missing: int, ts_code: str) -> None:
     """cache 有缺口 → 每个进程提示一次 (用户要知道数据缺了, 去跑 /t-sync-data)
 
@@ -95,8 +115,13 @@ def _warn_miss_once(n_missing: int, ts_code: str) -> None:
     if _MISS_WARNED:
         return
     _MISS_WARNED = True
-    print(f"  ⚠️ 行业威科夫 cache 缺 {n_missing} 行 (如行业 {ts_code}) → 该列显示「—」; "
-          f"跑 /t-sync-data --sw-index --sw-index-level L3 补齐", file=sys.stderr)
+    if ts_code in _sw_published_industries():
+        # 申万服务端就没发这个指数 → 跑 sync 补不上, 别让用户白跑
+        print(f"  ⚠️ 行业威科夫 cache 缺 {n_missing} 行 (如行业 {ts_code}) → 该列显示「—」; "
+              f"该行业属申万**未发布指数**(数据源限制), 跑 sync 也补不齐", file=sys.stderr)
+    else:
+        print(f"  ⚠️ 行业威科夫 cache 缺 {n_missing} 行 (如行业 {ts_code}) → 该列显示「—」; "
+              f"跑 /t-sync-data --sw-index --sw-index-level L3 补齐", file=sys.stderr)
 
 
 def industry_wyckoff_rows(ts_code: str, dates: list[str]) -> dict[str, dict]:

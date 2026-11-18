@@ -724,3 +724,50 @@ Type: rule
 - `tools/storage/store.py::_file_state` / `_sw_index_files_state` (指纹)
 - `tools/storage/store.py::DataStore._sw_index_frame` / `get_sw_index_bars` / `_industry_member_info`
 - `tests/unit/test_store_sw_index_cache.py` (回归测试: 撤掉修复 → 3 条红 / 4 passed)
+
+---
+
+### ⚠️ 「拉不到」有两种含义: 数据源没有 vs 接口故障 (2026-11-18)
+
+**事故**: 2026-11-18 tushare 的 `sw_daily` 接口**整体返空** (批量 0 行 + 单拉全 EMPTY/TIMEOUT)。
+旧逻辑把每一条失败都当成「申万没发这个指数」→ 记进 `no_data` 名单 + **30 天冷却** →
+**132 个行业被误判** (空调 / 冰洗 / 乳品 / 白酒 / 啤酒 / 零食 / 水电 / 高速 / 铁路 / 银行 / 传媒…)
+→ 未来 30 天这些行业永远不再重试 → cache 停在 11-17 → 个股报告「行业威科夫」列大面积「—」。
+
+更糟的是**降级路径放大了故障**: 批量返空 → 继续逐个单拉 → 实测 **514 次请求全空**
+(耗时 10+ 分钟), 还没拉到大数据反而把自己打成限频。
+
+**根因**: 把「服务端正常应答但无数据」(`status == "EMPTY"`) 和「请求失败」
+(`TIMEOUT` / `RATE_LIMITED` / `NETWORK_ERROR` / `TOKEN_MISSING` / `EXCEPTION_*`) 混为一谈,
+**两者都记进了「无数据名单」** —— 而这个名单的语义是「申万永久不发这个指数」。
+
+**修法 (3 条)**:
+| 层 | 改动 |
+|---|---|
+| 降级 | 批量返空 → **探针单拉 1 次** 判接口死活; 探针也空 = 接口故障 → **整段跳过** (不单拉/不写名单) |
+| 分类 | `_sw_fetch_verdict(status, api_ok)` → `NO_DATA` (EMPTY + 接口健康) / `FAULT` (其余 status) / `SKIP` (EMPTY + 接口不健康) |
+| 提交 | 无数据候选**延后到循环结束统一写**; 接口不健康时**一份都不写**; 连续 3 次故障 → 中止本轮剩余单拉 |
+
+**真实接口验证** (2026-11-18, 故障未恢复时跑): 网络请求 **514 → 2 次**, 耗时 10min → **4.3s**,
+无数据名单 **166 → 34** (误判清零), cache 零损坏。
+
+**⛔ 通用教训**:
+1. **「拉不到」不是一种状态** —— `EMPTY` / `TIMEOUT` / `RATE_LIMITED` / `PERM_DENIED` 含义完全不同,
+   混用会让「惩罚性缓存」(不重试名单) 变成数据永久缺失的凶手。
+2. **惩罚性缓存只在有确凿证据时写** —— 「30 天不重试」这种决定必须有正向证据
+   (服务端明确应答「没这个数据」), 不能由「我没拿到」推断。
+3. **批量失败时的降级路径不能放大故障** —— 批量空就意味着服务端整体异常, 此时逐个单拉
+   几百次是雪上加霜; 先用 **1 次探针**判死活, 再决定要不要降级。
+4. **写「不重试」类名单前先看整体健康度** —— 个体失败不能当群体结论。
+5. **提示文案也要分情况** —— `industry_stage.py` 现在会查 `no_data` 名单:
+   在名单里 → 「申万未发布该指数 (数据源限制), 跑 sync 也补不齐」;
+   不在名单 → 「跑 sync 补齐」。旧文案一律说「跑 sync 补齐」, 对前者是误导。
+
+**apply when:** 任何「拉数据失败 → 记名单/跳过/拉黑」的处理; 任何批量接口 + 单条降级组合。
+
+**相关代码:**
+- `tools/storage/sync.py::_sw_fetch_verdict` (失败分类, 可单测)
+- `tools/storage/sync.py::action_sw_index` (探针 + 延后提交 + 故障中止)
+- `tools/storage/sync.py::SW_API_FAULT_STREAK` (连续故障中止阈值 = 3)
+- `tools/analysis/industry_stage.py::_sw_published_industries` (提示文案分流)
+- `tests/unit/test_sw_index_api_fault.py` (13 条回归测试)

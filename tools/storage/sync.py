@@ -487,6 +487,9 @@ def action_cache(codes: list[str]) -> int:
 SW_INDEX_HISTORY_START = "20191113"
 # 申万没发数据的行业: 记入名单后 N 天内不重试 (省网络)
 SW_NO_DATA_RETRY_DAYS = 30
+# 单拉连续故障 N 次 → 判定接口异常, 中止本轮剩余单拉 (2026-11-18 加)
+#   背景: 接口故障时逐个单拉 = 白烧几百次请求, 还会把自己打成限频 (雪上加霜)
+SW_API_FAULT_STREAK = 3
 # 指数停更判定: 本地最新日期落后今天超过 N 天 → 认定停更, 记 "可得上限"
 SW_STOPPED_DAYS = 30
 # 行业成分表 (index_member_all) 缓存天数 — 成分表几乎不变 (新股上市/调级才动)
@@ -590,6 +593,22 @@ def _needed_l3_codes() -> set[str]:
     except Exception as e:
         print(f"  ⚠️ 按需 L3 集合计算失败 (归属查询): {e}")
     return out
+
+
+def _sw_fetch_verdict(status: str, api_ok: bool) -> str:
+    """单拉失败 → 怎么判定 (2026-11-18 加, 可单测)
+
+    status = _safe_call 的返回值 (OK / EMPTY / TIMEOUT / RATE_LIMITED /
+    NETWORK_ERROR / PERM_DENIED / TOKEN_MISSING / EXCEPTION_*)
+
+    Returns:
+        "NO_DATA" — 记入无数据名单 (接口健康时服务端正常应答但无数据 = 申万真没发这个指数)
+        "FAULT"   — 接口故障, **绝不记名单** (记了就是 30 天冷却 → 真数据永久缺失)
+        "SKIP"    — 暂不记 (接口本身不健康时的 EMPTY, 不能当证据)
+    """
+    if status == "EMPTY":
+        return "NO_DATA" if api_ok else "SKIP"
+    return "FAULT"
 
 
 def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> int:
@@ -780,6 +799,8 @@ def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> in
     batch, bstatus = get_sw_daily()
     batch_max = ""
     n_batch = 0
+    # 接口是否可用 (决定「单拉返空」能不能当「申万真没发数据」)
+    api_ok = True
     if batch:
         rows = []
         for r in batch:
@@ -795,6 +816,27 @@ def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> in
             print(f"  ✅ 批量落盘 {n_batch} 行 (覆盖 {n_codes} 个行业, 最新 {batch_max})")
     else:
         print(f"  ⚠️ 批量拉取返空/失败: {bstatus}")
+        # ⚠️ 2026-11-18 修 (事故: 132 个行业被误记进无数据名单, 30 天冷却 → 行业威科夫列全空):
+        #   批量接口返的是「最近 10 交易日 × 全部指数」, **历史数据不会因为「今天没发」而消失**,
+        #   所以批量返空 = 服务端故障/限频, 不是「申万没发数据」。
+        #   旧逻辑: 批量空 → 继续逐个单拉 (实测烧了 514 次请求全空) → 全记进 no_data 名单
+        #          → 30 天冷却 → 空调/冰洗/乳品/白酒… 全部被误判成「申万不发」→ cache 永远缺。
+        #   新逻辑: 探针单拉 1 次判接口死活 ——
+        #     探针有数据 = 批量接口单点异常, 继续按 ts_code 单拉 (首次同步场景仍能工作);
+        #     探针也空   = 接口整体故障 → **本轮跳过全部单拉 + 不写无数据名单**, 下次 --auto 自动重试。
+        _probe_code = next(iter(gaps), None)
+        if _probe_code:
+            print(f"  🔎 探针单拉 {_probe_code} 判接口可用性 ...")
+            _probe_rows, _probe_status = get_sw_daily(ts_code=_probe_code)
+            if _probe_rows:
+                print(f"  ✅ 探针有数据 → 批量接口单点异常, 继续按 ts_code 单拉")
+            else:
+                api_ok = False
+                print(f"  🛑 探针也返空 ({_probe_status}) → 判定 sw_daily 接口整体故障")
+                print(f"     本轮跳过全部单拉, **不写无数据名单** (避免 30 天冷却误伤真数据)")
+                print(f"     名单与缓存保持原样, 下次 --auto 会自动重试")
+        else:
+            api_ok = False
 
     # 批量落盘后重算本地边界 (批量可能已经补上了某些行业的尾部)
     if batch:
@@ -806,7 +848,12 @@ def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> in
     #   ⚠️ 不能每个行业写一次 —— 年文件是全行业全年的数据 (一个 2026.parquet ≈ 30K 行),
     #      124 个行业各写一次 = 重写 124 × 8 个年文件, 直接跑到超时.
     pending: list[dict] = []
+    # 无数据候选 (循环结束后才提交进 meta —— 接口故障时本轮一份都不写)
+    no_data_candidates: dict[str, str] = {}
+    fault_streak = 0
     for code, (s, e) in gaps.items():
+        if not api_ok:
+            break                                     # 接口故障 → 不再白烧请求
         rng = local_range.get(code)
         lmin, lmax = rng if rng else (None, None)
         floor = meta["history_start"].get(code) or SW_INDEX_HISTORY_START
@@ -823,17 +870,37 @@ def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> in
             # start_date 过滤太狠 (常见于停更指数) → 退回全量再试一次
             rows, status = get_sw_daily(ts_code=code)
             if not rows:
-                print(f"    ⚠️ {code} 无数据 ({status}) → 记入无数据名单")
-                meta["no_data"][code] = today
+                # ⚠️ 2026-11-18 修: 区分「申万真没发」与「接口故障」——
+                #   EMPTY = 服务端正常应答但无数据 → 在接口健康时才算「真无数据」;
+                #   其余 (TIMEOUT / RATE_LIMITED / NETWORK_ERROR / TOKEN_MISSING ...)
+                #   一律是故障, **绝不记入名单** (记了就是 30 天冷却 → 真数据永久缺失)。
+                _verdict = _sw_fetch_verdict(status, api_ok)
+                if _verdict == "NO_DATA":
+                    fault_streak = 0
+                    no_data_candidates[code] = today
+                    print(f"    ⚠️ {code} 无数据 (EMPTY) → 记入无数据名单")
+                elif _verdict == "SKIP":
+                    fault_streak = 0
+                    print(f"    ⚠️ {code} 无数据 (EMPTY) → 接口不健康, 本轮不记名单")
+                else:
+                    fault_streak += 1
+                    print(f"    🛑 {code} 拉取失败 ({status}) → 接口故障, 不记入无数据名单")
+                    if fault_streak >= SW_API_FAULT_STREAK:
+                        api_ok = False
+                        print(f"    🛑 连续 {fault_streak} 次故障 → 判定接口异常, 中止本轮剩余单拉")
                 continue
             # ⚠️ 全量拉会带回地板之前的老数据 (实测 801012 能追到 20120801)
             #   → 裁掉, 保证所有行业都是同一段历史 (7 年), 不多出一堆 2012~2018 年文件
             rows = [r for r in rows
                     if str(r.get("trade_date", "")) >= SW_INDEX_HISTORY_START]
             if not rows:
-                print(f"    ⚠️ {code} 无数据 ({status}) → 记入无数据名单")
-                meta["no_data"][code] = today
+                if api_ok:
+                    no_data_candidates[code] = today
+                    print(f"    ⚠️ {code} 无数据 (裁剪后为空) → 记入无数据名单")
+                else:
+                    print(f"    ⚠️ {code} 无数据 (裁剪后为空) → 接口不健康, 本轮不记名单")
                 continue
+        fault_streak = 0
         for r in rows:
             if "pct_change" in r:
                 r["pct_chg"] = r.pop("pct_change")
@@ -858,6 +925,13 @@ def action_sw_index(level: str = "L2", only_codes: set[str] | None = None) -> in
     n_single = _append_records_by_year(pending, SW_INDEX_KLINE_DIR) if pending else 0
 
     # ---------- 5. 落盘 meta ----------
+    # ⚠️ 2026-11-18 修: 无数据名单**延后到这里统一提交**, 且只在「接口健康」时才写 ——
+    #   接口故障 (api_ok=False) 时本轮一份都不写, 避免 30 天冷却把真数据误判成永久缺失。
+    if api_ok:
+        if no_data_candidates:
+            meta["no_data"].update(no_data_candidates)
+    elif no_data_candidates:
+        print(f"  ⚠️ 本轮接口异常, 放弃写入 {len(no_data_candidates)} 条无数据记录 (等下次重试)")
     _sw_meta_save(meta)
 
     n_files = len(list(SW_INDEX_KLINE_DIR.glob("*.parquet")))
