@@ -54,6 +54,12 @@ STOCK_BASIC_DIR = Path("data/history/stock_basic")
 STOCK_BASIC_DIR.mkdir(parents=True, exist_ok=True)
 STOCK_BASIC_PARQUET = STOCK_BASIC_DIR / "stock_basic.parquet"
 
+# 2026-11-19 加: 个股资金流 (tushare moneyflow, 按季分文件)
+#   背景 = 2026-10-28 曾整档删除 fflow, 2026-11-19 用户拍板重建
+#   (原删除理由是"陈旧导致系统性看空 + 对 action 零影响", 与"能不能拿到历史某一天"是两回事)
+MONEYFLOW_DIR = Path("data/history/moneyflow")
+MONEYFLOW_DIR.mkdir(parents=True, exist_ok=True)
+
 FIN_DIR = Path("data/history/financials")
 FIN_DIR.mkdir(parents=True, exist_ok=True)
 

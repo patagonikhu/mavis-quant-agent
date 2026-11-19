@@ -71,8 +71,14 @@ sync_data → DataStore → AnalysisEngine → RenderData → report_renderer
 TTM 亏损的票该列显示「—」是诚实表现, 别拿 `pe` 兜底。
 → `handbook/lessons/03-finance.md` 第 7/8 条
 
-**已彻底删除, 禁止复活**: OBV / fflow 主力资金流 / PEG / DCF L / 多市场共振 res / EPS 机构一致预期 / 因子矩阵投票。
+**已彻底删除, 禁止复活**: OBV / PEG / DCF L / 多市场共振 res / EPS 机构一致预期 / 因子矩阵投票。
 删除原因与事故实录 → `handbook/lessons/` (03-finance + 05-render-lint)。
+
+**fflow 主力资金流**: 2026-10-28 曾整档删除 (陈旧导致系统性看空 + 对 action 零影响, 评估见
+`docs/fflow-removal-assessment.md`)。**2026-11-19 用户拍板重建为「独立数据源」**
+(`sync --moneyflow` → `data/history/moneyflow/`, 12 列, 按 trade_date 逐日拉全市场)。
+⚠️ **只做查询/研究用, 不进任何判定投票** —— 原删除理由 (陈旧 → 系统性看空) 依然成立。
+→ `handbook/lessons/07-backtest.md` 第 7 条
 
 ---
 

@@ -54,8 +54,13 @@ bash tools/with_venv.sh python -m tools.storage.sync --auto-force
   - 日常增量 1 次请求;首次 1+N 次 (N=缺口行业数)
   - 已知坑:134 个 L2 里只有 124 个在服务端批量覆盖内;9 个申万没发数据(记入无数据名单,30 天不重试);
     `801011 林业Ⅱ` 2021-12 停更(按"该指数可得上限"判定,不会反复空拉)
-- **L3 三级行业 (2026-11-12 加)**: 个股报告「行业威科夫」列要显示**三级**行业 → 需要 L3 指数 K 线
-  - `--sw-index-level L3` (或 `both`) 拉 L3; 分类表改成**多 level 共存** (L1/L2/L3 各一次 index_classify, 合并进同一 parquet)
+- **`--moneyflow` (2026-11-19 加, 独立数据源)**: 个股资金流 (tushare moneyflow)
+  - **1 次 REST call 拉全市场一天** (实测 5580 行 / 0.44s) → 落盘 `data/history/moneyflow/{YYYYQN}.parquet` (12 列)
+  - **不随 `--auto` 默认跑** (首次回补 5 年 ≈ 1215 天 ≈ 15 分钟, 之后才变日增量)
+  - 常用: `--moneyflow` (补增量) / `--moneyflow-start 20211008` (指定回补起点) / `--moneyflow-force` (重拉)
+  - ⚠️ **只做查询/研究用, 不进任何判定投票** (原 2026-10-28 删除 fflow 的理由依然成立)
+  - ⚠️ **必须按 trade_date 拉, 不能按 ts_code 拉** (按票拉 = 5580 call/天, 贵 5580 倍)
+- **L3 三级行业 (2026-11-12 加)**: 个股报告「行业威科夫」列要显示**三级**行业 → 需要 L3 指数 K 线  - `--sw-index-level L3` (或 `both`) 拉 L3; 分类表改成**多 level 共存** (L1/L2/L3 各一次 index_classify, 合并进同一 parquet)
   - **`--sw-l3-scope needed` (默认) = 按需**: 只拉**会出个股报告的票**涉及的 L3
     (watchlist 全部票 + `docs/` 下已有个股报告的票) —— 2026-11-12 实测 139 个 L3 vs 全量 337 个
     → **请求数 139 vs 337**。`--sw-l3-scope all` 才拉全量。

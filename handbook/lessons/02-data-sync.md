@@ -816,3 +816,65 @@ Type: rule
 - `tools/storage/sync.py::_sw_fetch_verdict` (4 值判定 + 本地交叉验证)
 - `tools/storage/sync.py::action_sw_index` (传 `has_local_kline=code in local_range`)
 - `tests/unit/test_sw_index_api_fault.py` (17 条, 含 2 条交叉验证回归)
+
+---
+
+### moneyflow (个股资金流) 数据源 — 1 call 拉全市场一天 (2026-11-19)
+
+**需求**: 用户问「tushare 有接口可以看历史上某一天某只股票 fflow 流入流出多少吗」→ **有, 且实测可用**。
+
+### 接口与成本 (实测 2026-11-19, 5000 积分档)
+
+| 项 | 实测值 |
+|---|---|
+| 接口 | `pro.moneyflow(ts_code=..., start_date=..., end_date=...)` 或 `pro.moneyflow(trade_date=...)` |
+| **1 call 拉全市场一天** | ✅ 20261118 → **5580 行 / 0.44s** |
+| 单次上限 | 6000 行 → **余量只剩 420 行 (7.5%)** |
+| `limit/offset` 分页 | ✅ 支持 (超 6000 时可翻页) |
+| 限频 | 200 次/分 (单接口同) → sleep 0.3s, 连打 20 次零限频 |
+| 数据起点 | 2010 年 (2005 年返空) |
+| **字段完整起点** | **2015 起 net_mf_amount 100% 有值** (2010: 874/1771, 2011: 834/2083) |
+| 存储 | 12 列 zstd parquet ≈ **303 KB/天** → 5 年 1215 天 ≈ **368 MB** |
+
+### ⚠️ 必须按 trade_date 拉, 不要按 ts_code 拉
+
+按票拉 = 5580 只 × 每天 = 5580 call/天, 比按日拉贵 **5580 倍**。
+`pro.moneyflow(trade_date='20261118')` 一次给全市场 —— 跟 `stk_factor_pro` 同一个模式。
+
+### 落地
+
+- `tools/storage/sources/tushare.py::get_moneyflow_by_date` (1b 段)
+- `tools/storage/caches/moneyflow_history.py` (12 列 + done 塞 parquet metadata, append 语义)
+- `tools/storage/store.py::MONEYFLOW_DIR` = `data/history/moneyflow/{YYYYQN}.parquet`
+- `tools/storage/sync.py::action_moneyflow` + `--moneyflow` / `--moneyflow-start` / `--moneyflow-force`
+- 半拉检测: 行数 < 基准 70% → **不标 done** (下次补), 跟 stk_factor 同口径
+- 2021-10-08 起 (对齐 analysis_cache 起点) ≈ 1215 天 ≈ 15 分钟
+
+### ⚠️ 6000 行上限会触顶 → 已加自动分页 (2026-11-19 实测确认)
+
+2024-06 全市场 5100 行 → 2026-11 已 5580 行, **两年涨 480 只** → 大约 3~4 年后破 6000。
+
+**实测确认的行为** (2026-11-19, monkeypatch `requests.post` 计数 + 看 tushare client.py):
+1. `pro.query()` = **单个 `requests.post`**, 无自动分页、无自动重试 → **1 个 REST call = 1 个 HTTP 请求** ✓
+2. `limit` / `offset` 是**服务端分页参数** (同一个 HTTP call 里带), 实测 `offset=5500&limit=100` → 返 80 行 (= 5580-5500) ✓
+3. **单次服务端硬截断 6000 行, 超出部分不返回且不报错** ← ⚠️ 这才是最危险的
+4. `offset` 超出范围 → 返回 0 行 (可作翻页终止条件)
+
+**⛔ 为什么"半拉检测"救不了**: 截断后行数会**稳定在 6000**, 而基准线也会是 6000 →
+`行数 < 基准×70%` 永远不成立 → **静默丢数据, 永远发现不了**。
+
+**修法**: `get_moneyflow_by_date` 自己翻页 —— 返回行数 == page_size 时用 offset 继续,
+翻到不足一页为止 (offset 超范围返 0 行 → 终止)。已加 6 条单测锁住
+(不足一页只调 1 次 / 正好塞满触发翻页 / 空页终止 / page_size 可调自测)。
+
+**通用教训**: 任何"单次上限 N 行"的接口, **超过 N 之后是静默截断, 不是报错** →
+必须自己按 offset 翻页, 别指望错误码告诉你。加半拉检测不够 (基准也会跟着被截断)。
+
+### ⛔ 口径警告 (别当"谁在买谁在卖")
+
+`net_mf_amount` = **主动买卖单净值** (基于 L2), tushare 官方明确说**不能简单把四档买卖额相减**。
+分档规则: 小单 <5万 / 中单 5-20万 / 大单 20-100万 / 特大单 ≥100万。
+这是「按成交单金额分档 + 主动方向」的统计, **不是**真实资金流向 (那个要看龙虎榜/机构席位/北向)。
+
+**apply when:** 任何要拉资金流 / 问「资金流入流出」的场合;
+任何估算 tushare 大数据源回补成本时 (**1 call/天 = 交易日数**, 别按票估)。

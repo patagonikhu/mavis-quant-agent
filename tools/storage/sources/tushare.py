@@ -9,6 +9,7 @@ Token: 从 os.environ["TUSHARE_TOKEN"] 读 (.env 文件, 不进 git)
   2. stk_factor_pro - PE/PB/PS/PS-TTM/股息率/自由流通股换手率/总股本/流通股本 (5000 积分档 pro, v6.2.4 替代 daily_basic)
   3. index_daily   - 指数 K 线 (指数要走 index_daily, daily 只返个股)
   4. fund_basic / fund_daily - ETF 场内基金
+  5. moneyflow     - 个股资金流 (2026-11-19 加, 按 trade_date 拉全市场, 1 call/天)
 
 其余接口 (stock_basic / fina_indicator_vip / forecast ...) 由调用方直接用 _safe_call 拉。
 
@@ -242,9 +243,67 @@ def get_stk_factor_by_date(trade_date: str) -> tuple[list[dict] | None, str]:
 
 
 # ============================================================
-# 2. 指数 K 线 index_daily
+# 4. 个股资金流 moneyflow (2026-11-19 加)
 # ============================================================
 
+
+def get_moneyflow_by_date(trade_date: str,
+                           page_size: int = 6000) -> tuple[list[dict] | None, str]:
+    """按交易日拉全市场个股资金流, 一次返回当天所有股票。
+
+    trade_date: YYYYMMDD
+    返回 12 列: [{ts_code, trade_date, net_mf_amount, net_mf_vol,
+                 buy_sm_amount, sell_sm_amount, buy_md_amount, sell_md_amount,
+                 buy_lg_amount, sell_lg_amount, buy_elg_amount, sell_elg_amount}, ...]
+
+    实测 (2026-11-19, 5000 积分档):
+      - **1 次 REST call 拉全市场一天** (20261118 → 5580 行 / 0.44s)
+        (tushare pro client.py 的 query() = 单个 requests.post, 无自动分页无自动重试,
+         实测 monkeypatch 计数确认: 拉全市场一天 = HTTP 请求 1 次)
+      - 单次上限 **6000 行** (服务端硬截断, 超出部分不返回且**不报错**)
+        → 本函数加了**自动分页**: 返回行数 == page_size 时用 offset 继续翻, 翻到不足为止
+      - 按 trade_date 拉, **不要按 ts_code 拉** (按票拉 = 5580 call/天, 贵 5 千倍)
+      - 数据从 2010 年起, **2015 起 net_mf_amount 才 100% 完整** (2010/2011 只有约一半有值)
+      - 限频 200 次/分 → sync 侧 sleep 0.3s
+
+    ⚠️ 口径: net_mf_* 是**主动买卖单**净值 (基于 L2), tushare 官方明确说
+       **不能简单把四档买卖额相减**。这不是"谁在买谁在卖", 是按成交单金额分档 + 主动方向。
+    """
+    fields = (
+        "ts_code,trade_date,"
+        "net_mf_amount,net_mf_vol,"
+        "buy_sm_amount,sell_sm_amount,"
+        "buy_md_amount,sell_md_amount,"
+        "buy_lg_amount,sell_lg_amount,"
+        "buy_elg_amount,sell_elg_amount"
+    )
+    all_rows: list[dict] = []
+    offset = 0
+    status = "EMPTY"
+    while True:
+        data, status = _safe_call(
+            "moneyflow",
+            trade_date=trade_date,
+            fields=fields,
+            limit=page_size,
+            offset=offset,
+        )
+        if not data:
+            break
+        all_rows.extend(data)
+        if len(data) < page_size:
+            break                      # 不足一页 = 已拉完
+        offset += page_size           # 正好一页 = 可能被截断, 翻下一页
+        if offset > 500000:           # 安全阀 (理论不可能到)
+            break
+    if not all_rows:
+        return None, status
+    return all_rows, "OK"
+
+
+# ============================================================
+# 2. 指数 K 线 index_daily
+# ============================================================
 
 def get_index_daily(code: str, start_date: str = "", end_date: str = "", limit: int = 60) -> tuple[list[dict] | None, str]:
     """指数 K 线 (Tushare.index_daily, 跟 get_daily 区别: 用 index_daily 接口拉指数而非个股)

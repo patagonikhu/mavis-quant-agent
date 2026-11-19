@@ -377,6 +377,104 @@ def action_stk_factor(force: bool = False) -> int:
     return n_total
 
 
+def action_moneyflow(start_date: str = "20211008", force: bool = False) -> int:
+    """拉全市场个股资金流 (moneyflow) → data/history/moneyflow/{YYYYQN}.parquet
+
+    2026-11-19 加 (用户拍板重建, 推翻 2026-10-28 "整档删除 fflow" 定案):
+      - 需求 = 「看历史上某一天某只股票 fflow 流入流出多少」
+      - tushare moneyflow 实测可用: **1 次 REST call 拉全市场一天** (20261118 → 5580 行 / 0.44s)
+      - 单次上限 6000 行 → 余量 7.5%, 触顶后要改 limit/offset 分页
+      - 按 trade_date 拉, **不要按 ts_code 拉** (按票拉 = 5580 call/天)
+      - 数据从 2010 起, 但 **2015 起 net_mf_amount 才 100% 完整** → 默认从 20211008 起
+        (对齐 analysis_cache 起点, 5 年历史)
+      - 限频 200 次/分 → sleep 0.3s; 1215 天 ≈ 15 分钟
+      - done 进度塞 parquet metadata (跟 stk_factor 同模式), 崩了能续跑
+    """
+    from .sources.tushare import get_moneyflow_by_date, _safe_call
+    from .caches.moneyflow_history import (
+        write_moneyflow_quarter, read_quarter_done_dates, read_all_done_dates,
+        read_rows_count_by_date,
+    )
+    from .caches.quarter_utils import _quarter_of as _q_of, quarters_since
+    import time
+    from datetime import datetime
+
+    done = read_all_done_dates()
+    counts = read_rows_count_by_date()
+    print(f"  📋 续跑: 已完成 {len(done)} 个 trade_date (从 parquet metadata)")
+
+    sd = datetime.strptime(start_date, "%Y%m%d")
+    today = datetime.now()
+    cal_data, _ = _safe_call(
+        "trade_cal", exchange="SSE", is_open="1",
+        start_date=sd.strftime("%Y%m%d"),
+        end_date=today.strftime("%Y%m%d"), fields="cal_date",
+    )
+    all_dates = sorted([c["cal_date"] for c in (cal_data or [])])
+    pending = [d for d in all_dates if d not in done]
+    print(f"  📅 总交易日: {len(all_dates)}  已完成: {len(done)}  待拉: {len(pending)}")
+
+    if not pending and not force:
+        print(f"  ✅ 全部完成, 无需重拉")
+        return 0
+
+    all_quarters = quarters_since(sd.strftime("%Y%m%d"), today.strftime("%Y%m%d"))
+    quarter_data: dict[str, list[dict]] = {q: [] for q in all_quarters}
+    quarter_done: dict[str, set[str]] = {
+        q: read_quarter_done_dates(q) for q in all_quarters
+    }
+    # 半拉基准: 历史各日行数中位数 (缺数时用本次最大值兜底)
+    if counts:
+        _sorted = sorted(counts.values())
+        base_rows = _sorted[len(_sorted) // 2]
+    else:
+        base_rows = 0
+
+    t0 = time.time()
+    n_total = 0
+    max_rows_seen = base_rows
+    for i, d in enumerate(pending, 1):
+        data, status = get_moneyflow_by_date(d)
+        if not data and status == "EMPTY":
+            time.sleep(5)
+            data, status = get_moneyflow_by_date(d)
+        if not data:
+            print(f"  ⚠️ {d}: 拉取失败 ({status})")
+            continue
+        rows = len(data)
+        max_rows_seen = max(max_rows_seen, rows)
+        # 半拉检测: 行数明显偏少 → 不标 done (下次补, 跟 stk_factor 同口径)
+        if max_rows_seen and rows < max_rows_seen * 0.7:
+            print(f"  ⚠️ {d}: 只拉到 {rows} 行 (基准 {max_rows_seen}), 判定半拉, 不标 done")
+            continue
+        q = _q_of(d)
+        quarter_data[q].extend(data)
+        n_total += rows
+        quarter_done[q].add(d)
+        done.add(d)
+        # 每 10 个 trade_date 落盘一次 (崩了不丢数据)
+        if i % 10 == 0 or i == len(pending):
+            for _q in list(quarter_data):
+                if quarter_data[_q]:
+                    write_moneyflow_quarter(_q, quarter_data[_q], sorted(quarter_done[_q]))
+                    quarter_data[_q] = []
+            elapsed = time.time() - t0
+            rate = i / elapsed if elapsed else 0
+            eta = (len(pending) - i) / rate if rate else 0
+            print(f"  [{i}/{len(pending)}] {d} +{rows}行 | 累计 {n_total:,} | "
+                  f"{elapsed:.0f}s ETA={eta:.0f}s", flush=True)
+        time.sleep(0.3)   # 200 次/分 限频
+
+    # 收尾: 写完剩余季度
+    for _q in list(quarter_data):
+        if quarter_data[_q]:
+            write_moneyflow_quarter(_q, quarter_data[_q], sorted(quarter_done[_q]))
+
+    print(f"  ✅ moneyflow 完成: {n_total:,} 行, {len(done)} 个交易日, "
+          f"总耗时 {(time.time()-t0)/60:.1f} 分钟")
+    return n_total
+
+
 def action_stock_basic() -> int:
     """股票基础信息 (行业/名称) — 一次性, 每月跑 1 次"""
     from .store import sync_stock_basic
@@ -1463,6 +1561,10 @@ def main():
                          help="signal_cache 缓存 (analysis_cache.db)")
     actions.add_argument("--etf", action="store_true",
                          help="[2026-10-14 加] ETF 场内基金 (fund_basic 月级 + fund_daily 日增量, 默认随 --auto 跑)")
+    actions.add_argument("--moneyflow", action="store_true",
+                        help="个股资金流 (tushare moneyflow, 按 trade_date 逐日拉全市场, "
+                             "1 call/天). 首次跑会回补 5 年 (~1215 天 ≈ 15 分钟), "
+                             "之后只补增量. 落盘 data/history/moneyflow/")
     actions.add_argument("--sw-index", action="store_true",
                          help="[2026-11-11 加] 申万行业指数 (index_classify + sw_daily, 给行业算威科夫 stage, 默认随 --auto 跑)")
     parser.add_argument("--sw-index-level", default="L2",
@@ -1481,6 +1583,10 @@ def main():
     parser.add_argument("--auto-force", action="store_true",
                         help="自动检测 + 强刷所有 stale flag")
     parser.add_argument("--period", help="财务指定季度 (例: 20251231, 跟 --financials 一起用)")
+    parser.add_argument("--moneyflow-start", default="20211008",
+                        help="--moneyflow 回补起始日 (默认 20211008, 对齐 analysis_cache 起点)")
+    parser.add_argument("--moneyflow-force", action="store_true",
+                        help="--moneyflow 强制重拉 (忽略 done 进度)")
 
     args = parser.parse_args()
 
@@ -1534,7 +1640,7 @@ def main():
     # 没传任何 sync flag + 不是 --status / --auto → 默认走 --auto (智能检测)
     any_sync_flag = any([
         args.kline, args.stk_factor, args.stock_basic, args.financials,
-        args.cache, args.all_data, args.etf, args.sw_index,
+        args.cache, args.all_data, args.etf, args.sw_index, args.moneyflow,
     ])
     if not any_sync_flag:
         print(f"=== Mavis sync_data (scope: {scope_label}) [默认 --auto 智能检测] ===")
@@ -1578,6 +1684,12 @@ def main():
         sync_etf_basic()
         sync_etf_incremental()
 
+    # 2026-11-19 加: --moneyflow (个股资金流, 按 trade_date 逐日拉全市场)
+    if args.moneyflow:
+        print()
+        print("[10/7] --moneyflow (个股资金流, 按 trade_date 逐日拉全市场)")
+        action_moneyflow(start_date=args.moneyflow_start, force=args.moneyflow_force)
+
     # 2026-11-11 加: --sw-index (申万行业指数, 给行业算威科夫 stage)
     if args.sw_index:
         _lvl = str(args.sw_index_level).upper()
@@ -1592,7 +1704,7 @@ def main():
 
     # 全部 flag 都没开 + 也不是 --status → 给个友好提示
     if not any([args.kline, args.stock_basic, args.financials,
-                args.cache, args.etf, args.sw_index]):
+                args.cache, args.etf, args.sw_index, args.moneyflow]):
         print("\n💡 没指定任何行为, 看 --help 选 flag")
         print("   最常用: python -m tools.sync --all-data")
 
