@@ -1301,7 +1301,7 @@ def _section_factor_matrix(data: RenderData) -> str:
 # 2026-11-13 改 2 列内容 (用户指令, 列数不变):
 #   ① 「MA20斜率」→「MA5/20斜率(%/日)」: 加 MA5 的 5 日斜率, 两值同列 (MA5/MA20)
 #   ② 「MA偏离(MA5/20/60)」→「MA偏离(MA5/20/60/200)」: 加 MA200 档
-FACTOR_HISTORY_HEADER = "| 日期 | 收盘 | 威科夫(日/周) | 威科夫强度 | 子事件(日/周) | 行业威科夫(日/周,三级) | 行业强度 | 行业子事件(日/周) | RSI6 | MACD | DIF | DEA | BARΔ | 量比 | MA5/20斜率(%/日) | MA偏离(MA5/20/60/200) | 布林% | BBW | KDJ(K/D/J) | KDJ金叉 | ATR% | MACD状态 | PE(TTM) |"
+FACTOR_HISTORY_HEADER = "| 日期 | 收盘 | 威科夫(日/周) | 威科夫强度 | 子事件(日/周) | 行业威科夫(日/周,三级) | 行业强度 | 行业子事件(日/周) | RSI6 | MACD | DIF | DEA | BARΔ | 量比 | 资金流(5日) | 资金流占比 | MA5/20斜率(%/日) | MA偏离(MA5/20/60/200) | 布林% | BBW | KDJ(K/D/J) | KDJ金叉 | ATR% | MACD状态 | PE(TTM) |"
 # 2026-10-14 修: sep 从 header 自动算列数, 防止加列时 sep 跟 header 脱节
 # (昨天 KDJ 加 2 列漏改 sep 25 cell vs 24 cell → GFM 表格不渲染)
 FACTOR_HISTORY_SEP    = "|" + "---|" * (FACTOR_HISTORY_HEADER.count("|") - 1)
@@ -1441,11 +1441,23 @@ def _format_factor_row(rows: list[dict], idx: int) -> str | None:
                       f"/{_tok(ind_w, row.get('ind_strength_weekly'), row.get('ind_channel_weekly'))}")
     ind_se = f"{se_short(row.get('ind_sub_event_daily'))}/{se_short(row.get('ind_sub_event_weekly'))}"
 
+    # 资金流 (2026-11-19 加): 近 5 日净流入 (亿元) + 占近 5 日成交额比 (%)
+    #   判定在生产侧算好 (compute_factor_history 塞 moneyflow_* 字段), 渲染器只读不算。
+    #   ⚠️ net_mf_amount 单位是万元 → /10000 换成亿元; 占比已换算过 (net万×10/成交额千)。
+    _mf_net = row.get('moneyflow_net_5d')
+    if _mf_net is None:
+        mf_net_s = "—"
+    else:
+        mf_net_s = f"{_mf_net / 10000.0:+.2f}亿"
+    _mf_ratio = row.get('moneyflow_ratio_5d')
+    mf_ratio_s = f"{_mf_ratio:+.2f}%" if _mf_ratio is not None else "—"
+
     line = (
         f"| {row['date']} | ¥{close_fmt} "
         f"| {wy} | {strength_s} | {se} "
         f"| {ind_wy} | {ind_strength_s} | {ind_se} "
         f"| {rsi6_s} | {macd_s} | {dif_str} | {dea_str} | {bar_d_s} | {vol_s} "
+        f"| {mf_net_s} | {mf_ratio_s} "
         f"| {slope_s} | {ma_s} "
     )
     bpct  = row.get('boll_pct')

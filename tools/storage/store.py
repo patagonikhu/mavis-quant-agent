@@ -890,6 +890,81 @@ def batch_load_daily_basic(code: str, dates: list[str]) -> dict[str, dict]:
         return {}
 
 
+def moneyflow_ratio_pct(net_amount_wan: float | None,
+                        turnover_amount_qian: float | None) -> float | None:
+    """净流入占成交额比 (%) —— 单位换算的**唯一出口**
+
+    ⚠️ moneyflow 的 amount 系列是**万元**, daily.amount 是**千元** (差 10 倍):
+        占比% = net(万元) × 1e4 / (成交额(千元) × 1e3) × 100
+               = net(万元) × 10 / 成交额(千元)
+
+    手算校验 (002371.SZ 20261118):
+        5 日净流入 = 26031 - 31017 - 26389 + 12507 + 19193 = +325 万
+        5 日成交额 = 32,101,275 千 = 321 亿
+        占比 = 325 × 10 / 32,101,275 × 100 = 0.0101%  ✅
+
+    Args:
+        net_amount_wan:   净流入额 (万元)
+        turnover_amount_qian: 成交额 (千元)
+    Returns:
+        占比 % (float) 或 None (任一缺失)
+    """
+    if net_amount_wan is None or not turnover_amount_qian:
+        return None
+    try:
+        return round(float(net_amount_wan) * 10.0 / float(turnover_amount_qian) * 100, 2)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def batch_load_moneyflow(code: str, dates: list[str]) -> dict[str, dict]:
+    """批量读 moneyflow (个股资金流), 1 次 SQL 拿 N 天数据, 按 trade_date 索引
+
+    2026-11-19 加: 因子历史表要显示「最近几天有没有资金进来、进来多少」。
+
+    Args:
+        code:  6 位股票代码
+        dates: ['20260831', '20260901', ...] 8 字符 trade_date 列表
+
+    Returns:
+        dict[date, dict] 例: {'20261118': {'net_mf_amount': 15592.55,
+                                          'big_net_amount': 2524.18}, ...}
+        没数据的 date 不在 dict 里 (ETF / 上市晚 / 资金流没覆盖)
+
+    ⚠️ **单位**: moneyflow 的 amount 系列是**万元**, 而 daily.amount 是**千元**
+       (两者差 10 倍)。算「净流入占成交额比」时必须换算:
+       占比% = net_mf_amount(万) × 10 / 成交额(千)
+    """
+    if not dates:
+        return {}
+    try:
+        import duckdb
+        ts_code = _to_ts_code(code)
+        dates_clean = [d.replace("-", "")[:8] for d in dates]
+        dates_str = ",".join(f"'{d}'" for d in dates_clean)
+        sql = f"""
+            SELECT trade_date, net_mf_amount, net_mf_vol,
+                   buy_lg_amount + buy_elg_amount
+                     - sell_lg_amount - sell_elg_amount AS big_net_amount
+            FROM read_parquet('{MONEYFLOW_DIR}/*.parquet')
+            WHERE ts_code = '{ts_code}'
+              AND trade_date IN ({dates_str})
+        """
+        df = _conn().execute(sql).df()
+        if df.empty:
+            # 同 stk_factor: 后缀回退 (同一数字代码可能存成另一个市场后缀)
+            base = ts_code.split(".")[0]
+            for alt in (f"{base}.SZ", f"{base}.SH", f"{base}.BJ"):
+                if alt == ts_code:
+                    continue
+                df = _conn().execute(sql.replace(ts_code, alt)).df()
+                if not df.empty:
+                    break
+        return {row["trade_date"]: row.to_dict() for _, row in df.iterrows()}
+    except Exception:
+        return {}
+
+
 def read_daily_basic(ts_code: str) -> dict:
     """读取单只股票最新一天的 daily_basic。"""
     try:

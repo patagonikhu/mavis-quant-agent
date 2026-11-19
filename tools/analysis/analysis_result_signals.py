@@ -190,6 +190,37 @@ def compute_factor_history(ctx, lookback: int = 60,
         # 提取完立即释放，避免 AnalysisResult 大对象在循环结束前全部驻留内存
         del history[date_clean]
 
+    # 2026-11-19 加: 个股资金流 (moneyflow) → 近 5 日净流入 + 占成交额比
+    #   用户: 「在历史因子显示最近几天是不是有资金进来, 进了多少」
+    #   ⚠️ 单位: moneyflow 的 amount 系列是**万元**, daily.amount 是**千元** (差 10 倍)
+    #      占比% = net(万元) × 1e4 / (成交额(千元) × 1e3) × 100 = net × 10 / 成交额
+    from tools.storage.store import batch_load_moneyflow, moneyflow_ratio_pct
+    _mf_dates = [d.replace("-", "")[:8] for d in dates]
+    _mf_map = batch_load_moneyflow(ctx.code, _mf_dates)
+    _amount_by_date = {k["trade_date"].replace("-", "")[:8]: k.get("amount") for k in kline}
+    MONEYFLOW_WINDOW = 5
+    _mf_window: dict[str, tuple] = {}
+    for _i, _d in enumerate(_mf_dates):
+        _lo = max(0, _i - MONEYFLOW_WINDOW + 1)
+        _net = None
+        _amt = None
+        for _j in range(_lo, _i + 1):
+            _dj = _mf_dates[_j]
+            _mrow = _mf_map.get(_dj)
+            if _mrow:
+                _v = _mrow.get("net_mf_amount")
+                if _v is not None:
+                    _net = (_net or 0.0) + float(_v)
+            _a = _amount_by_date.get(_dj)
+            if _a:
+                _amt = (_amt or 0.0) + float(_a)
+        _ratio = moneyflow_ratio_pct(_net, _amt)
+        _mf_window[_d] = (_net, _ratio)
+    for _row in rows:
+        _v = _mf_window.get(str(_row.get("date", "")).replace("-", "")[:8])
+        _row["moneyflow_net_5d"] = _v[0] if _v else None
+        _row["moneyflow_ratio_5d"] = _v[1] if _v else None
+
     # 2026-11-05 删: post-process 计算连续 Accum 天数 (accum_days_daily/weekly)。
     #   原「A天(日/周)」列已改为「威科夫强度」列 (m/m1/m2/A/D), 该字段无消费方。
 
