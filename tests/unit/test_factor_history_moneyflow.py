@@ -54,14 +54,14 @@ def test_factor_history_header_has_moneyflow_columns():
 
 
 def test_moneyflow_columns_position():
-    """资金流 2 列必须在「量比」之后、「MA斜率」之前 (量能信息聚在一起)"""
+    """资金流 2 列位置: 「行业子事件(日/周)」之后、「RSI6」之前 (2026-11-19 用户定调)"""
     from tools.render.report_renderer import FACTOR_HISTORY_HEADER
     cols = [c.strip() for c in FACTOR_HISTORY_HEADER.strip("|").split("|")]
-    i_vol = cols.index("量比")
+    i_ind_se = cols.index("行业子事件(日/周)")
     i_mf = cols.index("资金流(5日)")
     i_ratio = cols.index("资金流占比")
-    i_slope = cols.index("MA5/20斜率(%/日)")
-    assert i_vol < i_mf < i_ratio < i_slope
+    i_rsi = cols.index("RSI6")
+    assert i_ind_se < i_mf < i_ratio < i_rsi
 
 
 def test_moneyflow_format_in_row():
@@ -111,10 +111,15 @@ def test_turnover_amplification_column():
 
 
 def test_turnover_amplification_position():
-    """放在「资金流占比」之后、「MA斜率」之前 (资金面指标聚在一起)"""
+    """跟资金流 2 列连着: 3 列都在「行业子事件(日/周)」之后、「RSI6」之前"""
     from tools.render.report_renderer import FACTOR_HISTORY_HEADER
     cols = [c.strip() for c in FACTOR_HISTORY_HEADER.strip("|").split("|")]
-    assert cols.index("资金流占比") < cols.index("成交额放大率") < cols.index("MA5/20斜率(%/日)")
+    i_ind_se = cols.index("行业子事件(日/周)")
+    i_mf = cols.index("资金流(5日)")
+    i_ratio = cols.index("资金流占比")
+    i_amp = cols.index("成交额放大率")
+    i_rsi = cols.index("RSI6")
+    assert i_ind_se < i_mf < i_ratio < i_amp < i_rsi
 
 
 def test_turnover_amplification_format():
