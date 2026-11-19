@@ -8,6 +8,8 @@ batch_backtest.py — 信号回测引擎 (SQLite 缓存版)
 交易口径 (2026-11-19 用户拍板, 全项目回测统一, 见 tools/analysis/trade_simulator.py):
   - 入场后 N 个交易日内, 盘中最高价触及 +止盈% → 止盈成交
   - 入场后 N 个交易日内, 盘中最低价触及 -止损% → 止损成交
+  - 浮盈峰值达 +激活% 后转保护模式: 保护价 = 入场价 × (1 + 峰值浮盈 × 回撤比例)
+    盘中最低价跌破保护价 → 移动止损成交 (锁住浮盈)
   - 都未触及 → 第 N 个交易日收盘价平仓 (到期)
   - 同日双触 → 保守按止损
   - 胜率 = 实际盈亏 > 0 的比例
@@ -56,6 +58,11 @@ ap.add_argument("--first-transition-only", action="store_true",
 ap.add_argument("--days", type=int, default=20, help="最长持有交易日 (默认20)")
 ap.add_argument("--target", type=float, default=5.0, help="止盈%% (默认5%%)")
 ap.add_argument("--stop", type=float, default=3.0, help="止损%% (默认3%%)")
+ap.add_argument("--trailing-activate", type=float, default=0.0,
+                help="移动止损激活阈值%%: 浮盈峰值达该值后进入保护模式 "
+                     "(0=不启用, 只用固定止损)")
+ap.add_argument("--trailing-drawdown", type=float, default=0.5,
+                help="移动止损回撤比例: 从浮盈峰值回撤多少就卖 (0.5=回撤一半)")
 ap.add_argument("--entry", choices=["next_open", "signal_close"], default="next_open",
                 help="入场口径: next_open=信号次日开盘 (默认) / signal_close=信号当日收盘")
 ap.add_argument("--industry-leader-rank", type=int, default=None,
@@ -206,7 +213,10 @@ if leader_rank > 0 or leader_pctile > 0:
 else:
     print(f"龙头过滤: 关闭 (全池 {len(CODES)} 只)")
 
-print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | 止损 {args.stop}% | 入场 {args.entry}")
+_trailing_desc = (f"移动止损 ≥{args.trailing_activate}% 后回撤 {int(args.trailing_drawdown*100)}%"
+                  if args.trailing_activate > 0 else "无移动止损")
+print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | "
+      f"止损 {args.stop}% | {_trailing_desc} | 入场 {args.entry}")
 if args.transition:
     _sig_desc = (f"A→M 转变日 ({args.transition}"
                  f"{', 每票只取第一次' if args.first_transition_only else ''})")
@@ -316,6 +326,8 @@ def backtest_one(code: str):
             take_profit_pct=args.target,
             stop_loss_pct=args.stop,
             entry_mode=args.entry,
+            trailing_activation_pct=args.trailing_activate,
+            trailing_drawdown_ratio=args.trailing_drawdown,
         )
         if trade is None:
             skipped += 1          # 剩余 K线不足持有期, 无法模拟 (尾部信号)
@@ -374,6 +386,7 @@ if skipped_total:
 if results_all:
     print(f"离场构成: 止盈 {summary['take_profit_count']} 笔 ({summary['take_profit_rate']}%) | "
           f"止损 {summary['stop_loss_count']} 笔 ({summary['stop_loss_rate']}%) | "
+          f"移动止损 {summary['trailing_stop_count']} 笔 ({summary['trailing_stop_rate']}%) | "
           f"到期平仓 {summary['expired_count']} 笔 ({summary['expired_rate']}%)")
     print(f"胜率(实际盈亏>0): {summary['win_rate']}% ({summary['win_count']}/{summary['total']})")
     print(f"均收益: {summary['avg_return']:+.2f}% | 中位: {summary['median_return']:+.2f}% | "
@@ -399,11 +412,13 @@ if results_all:
         md.append(f"| 最长持有 | {args.days}个交易日 |\n")
         md.append(f"| 止盈 | {args.target}% (盘中最高价触及) |\n")
         md.append(f"| 止损 | {args.stop}% (盘中最低价触及) |\n")
+        md.append(f"| 移动止损 | {('浮盈峰值 ≥ ' + str(args.trailing_activate) + '% 后回撤 ' + str(int(args.trailing_drawdown * 100)) + '% 即走') if args.trailing_activate > 0 else '未启用'} |\n")
         md.append(f"| 入场口径 | {args.entry} |\n")
         md.append(f"| 成交笔数 | {summary['total']} |\n")
         md.append(f"| 胜率 (实际盈亏>0) | **{summary['win_rate']}%** ({summary['win_count']}/{summary['total']}) |\n")
         md.append(f"| 止盈率 | {summary['take_profit_rate']}% ({summary['take_profit_count']}) |\n")
         md.append(f"| 止损率 | {summary['stop_loss_rate']}% ({summary['stop_loss_count']}) |\n")
+        md.append(f"| 移动止损率 | {summary['trailing_stop_rate']}% ({summary['trailing_stop_count']}) |\n")
         md.append(f"| 到期平仓率 | {summary['expired_rate']}% ({summary['expired_count']}) |\n")
         md.append(f"| 均收益 | {summary['avg_return']:+.2f}% |\n")
         md.append(f"| 中位收益 | {summary['median_return']:+.2f}% |\n")

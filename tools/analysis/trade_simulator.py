@@ -1,11 +1,13 @@
 """
-trade_simulator.py — 回测交易模拟 (止盈 / 止损 双边)
+trade_simulator.py — 回测交易模拟 (止盈 / 止损 / 移动止损)
 
 口径 (2026-11-19 用户拍板, 全项目回测统一):
   - 入场后 N 个交易日内, 盘中最高价触及 +止盈%  → 止盈成交
   - 入场后 N 个交易日内, 盘中最低价触及 -止损%  → 止损成交
-  - 两者都未触及                                  → 第 N 个交易日收盘价平仓 (到期)
-  - 同日既触及止盈又触及止损                      → 保守按止损 (盘中先后不可知)
+  - 浮盈峰值达 +激活% 后转「保护模式」: 保护价 = 入场价 × (1 + 峰值浮盈 × 回撤比例)
+    盘中最低价跌破保护价 → 移动止损成交 (把浮盈锁住)
+  - 都没触及                                  → 第 N 个交易日收盘价平仓 (到期)
+  - 同日既触及止盈又触及止损                  → 保守按止损 (盘中先后不可知)
   - 胜率 = 实际盈亏 > 0 的比例
 
 为什么必须有这个模块 (2026-11-19 事故):
@@ -13,20 +15,24 @@ trade_simulator.py — 回测交易模拟 (止盈 / 止损 双边)
   一只票先跌 20% 再涨回 +50%, 旧口径记 +50%, 但真实交易没有止损就爆了, 拿不到。
   胜率虚高、无法反映可执行性。用户在 t-backtest 明确否掉这个口径。
 
-成交价假设: 止盈/止损均按设定价位成交, 不计滑点与手续费 (信号研究口径)。
+移动止损的保护价基于**前一日收盘时的浮盈峰值** (实盘只能挂前一天的价, 当天路径未知) → 可执行。
+
+成交价假设: 止盈/止损/移动止损均按设定价位成交, 不计滑点与手续费 (信号研究口径)。
 ⚠️ 跳空缺口按设定价成交 = 偏乐观; `max_drawdown_pct` 记录的是真实盘中最低价,
    所以它可能比止损线还低 (跳空低开当天 low 到 -10%, 但成交仍按 -3% 止损价计)。
 
 用法:
     from tools.analysis.trade_simulator import simulate_trade, summarize_trades
     trade = simulate_trade(kline, signal_index=10, holding_days=20,
-                            take_profit_pct=5.0, stop_loss_pct=3.0)
+                            take_profit_pct=5.0, stop_loss_pct=3.0,
+                            trailing_activation_pct=3.0, trailing_drawdown_ratio=0.5)
 """
 from __future__ import annotations
 
 DEFAULT_TAKE_PROFIT_PCT = 5.0
 DEFAULT_STOP_LOSS_PCT = 3.0
 DEFAULT_HOLDING_DAYS = 30
+DEFAULT_TRAILING_DRAWDOWN_RATIO = 0.5
 
 # 入场口径: 信号次日开盘 (推荐, 信号是收盘后算出来的, 当日收盘价买不到)
 #           / 信号当日收盘 (历史口径, 偏乐观)
@@ -35,11 +41,13 @@ ENTRY_SIGNAL_CLOSE = "signal_close"
 
 EXIT_TAKE_PROFIT = "take_profit"
 EXIT_STOP_LOSS = "stop_loss"
+EXIT_TRAILING_STOP = "trailing_stop"
 EXIT_EXPIRED = "expired"
 
 _REASON_LABEL = {
     EXIT_TAKE_PROFIT: "止盈",
     EXIT_STOP_LOSS: "止损",
+    EXIT_TRAILING_STOP: "移动止损",
     EXIT_EXPIRED: "到期平仓",
 }
 
@@ -55,6 +63,8 @@ def simulate_trade(
     take_profit_pct: float = DEFAULT_TAKE_PROFIT_PCT,
     stop_loss_pct: float = DEFAULT_STOP_LOSS_PCT,
     entry_mode: str = ENTRY_NEXT_OPEN,
+    trailing_activation_pct: float = 0.0,
+    trailing_drawdown_ratio: float = DEFAULT_TRAILING_DRAWDOWN_RATIO,
 ) -> dict | None:
     """按路径逐日模拟一笔交易, 返回实际可拿到的结果。
 
@@ -65,6 +75,8 @@ def simulate_trade(
         take_profit_pct: 止盈百分比 (正数, 如 5.0 = +5%)
         stop_loss_pct: 止损百分比 (正数, 如 3.0 = -3%)
         entry_mode: ENTRY_NEXT_OPEN (信号次日开盘) / ENTRY_SIGNAL_CLOSE (信号当日收盘)
+        trailing_activation_pct: 浮盈峰值达该值 (%) 才启用移动止损; 0 = 不启用
+        trailing_drawdown_ratio: 从浮盈峰值回撤多少就卖 (0.5 = 回撤一半)
 
     Returns:
         交易结果 dict; 窗口不足 (剩余 K线 < holding_days) 时返回 None
@@ -91,9 +103,11 @@ def simulate_trade(
 
     take_profit_price = entry_price * (1 + take_profit_pct / 100)
     stop_loss_price = entry_price * (1 - stop_loss_pct / 100)
+    trailing_enabled = trailing_activation_pct > 0
 
     max_gain_pct = 0.0
     max_drawdown_pct = 0.0
+    peak_gain_pct = 0.0        # 到**前一日收盘**为止的浮盈峰值 (实盘只能挂昨天的价)
 
     for bar_index in range(first_check_index, last_check_index + 1):
         bar = kline[bar_index]
@@ -101,6 +115,11 @@ def simulate_trade(
         day_low = float(bar["low"])
         max_gain_pct = max(max_gain_pct, (day_high / entry_price - 1) * 100)
         max_drawdown_pct = min(max_drawdown_pct, (day_low / entry_price - 1) * 100)
+
+        # 保护价基于前一日收盘时的浮盈峰值 (今天的新高还没发生, 挂不了单)
+        guard_price = None
+        if trailing_enabled and peak_gain_pct >= trailing_activation_pct:
+            guard_price = entry_price * (1 + peak_gain_pct * trailing_drawdown_ratio / 100)
 
         # 同日双触 → 保守按止损 (盘中先后不可知, 宁可低估)
         if day_low <= stop_loss_price:
@@ -111,6 +130,13 @@ def simulate_trade(
             return _make_result(kline, entry_index, entry_price, bar_index,
                                 take_profit_price, EXIT_TAKE_PROFIT,
                                 max_gain_pct, max_drawdown_pct)
+        if guard_price is not None and day_low <= guard_price:
+            return _make_result(kline, entry_index, entry_price, bar_index,
+                                guard_price, EXIT_TRAILING_STOP,
+                                max_gain_pct, max_drawdown_pct)
+
+        # 收盘后更新峰值 (明天才能据此挂保护单)
+        peak_gain_pct = max(peak_gain_pct, (day_high / entry_price - 1) * 100)
 
     # 都没触发 → 到期平仓 (收盘价)
     exit_index = last_check_index
@@ -166,9 +192,11 @@ def summarize_trades(trades: list[dict]) -> dict:
         "avg_max_drawdown": round(sum(t["max_drawdown_pct"] for t in trades) / total, 3),
         "take_profit_count": reasons.get(EXIT_TAKE_PROFIT, 0),
         "stop_loss_count": reasons.get(EXIT_STOP_LOSS, 0),
+        "trailing_stop_count": reasons.get(EXIT_TRAILING_STOP, 0),
         "expired_count": reasons.get(EXIT_EXPIRED, 0),
         "take_profit_rate": round(reasons.get(EXIT_TAKE_PROFIT, 0) / total * 100, 1),
         "stop_loss_rate": round(reasons.get(EXIT_STOP_LOSS, 0) / total * 100, 1),
+        "trailing_stop_rate": round(reasons.get(EXIT_TRAILING_STOP, 0) / total * 100, 1),
         "expired_rate": round(reasons.get(EXIT_EXPIRED, 0) / total * 100, 1),
         "avg_win": round(sum(wins) / len(wins), 3) if wins else 0.0,
         "avg_loss": round(sum(losses) / len(losses), 3) if losses else 0.0,
