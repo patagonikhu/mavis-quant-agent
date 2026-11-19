@@ -63,6 +63,10 @@ ap.add_argument("--trailing-activate", type=float, default=0.0,
                      "(0=不启用, 只用固定止损)")
 ap.add_argument("--trailing-drawdown", type=float, default=0.5,
                 help="移动止损回撤比例: 从浮盈峰值回撤多少就卖 (0.5=回撤一半)")
+ap.add_argument("--partial-take-profit", type=float, default=0.0,
+                help="分批止盈触发值%%: 浮盈达该值先卖一部分 (0=不启用)")
+ap.add_argument("--partial-size", type=float, default=0.5,
+                help="分批止盈时卖出多少比例 (0.5=卖一半; 剩余仓位止损移到成本价)")
 ap.add_argument("--entry", choices=["next_open", "signal_close"], default="next_open",
                 help="入场口径: next_open=信号次日开盘 (默认) / signal_close=信号当日收盘")
 ap.add_argument("--industry-leader-rank", type=int, default=None,
@@ -215,8 +219,10 @@ else:
 
 _trailing_desc = (f"移动止损 ≥{args.trailing_activate}% 后回撤 {int(args.trailing_drawdown*100)}%"
                   if args.trailing_activate > 0 else "无移动止损")
+_partial_desc = (f"分批止盈 ≥{args.partial_take_profit}% 卖 {int(args.partial_size*100)}%"
+                 if args.partial_take_profit > 0 else "无分批")
 print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | "
-      f"止损 {args.stop}% | {_trailing_desc} | 入场 {args.entry}")
+      f"止损 {args.stop}% | {_trailing_desc} | {_partial_desc} | 入场 {args.entry}")
 if args.transition:
     _sig_desc = (f"A→M 转变日 ({args.transition}"
                  f"{', 每票只取第一次' if args.first_transition_only else ''})")
@@ -328,6 +334,8 @@ def backtest_one(code: str):
             entry_mode=args.entry,
             trailing_activation_pct=args.trailing_activate,
             trailing_drawdown_ratio=args.trailing_drawdown,
+            partial_take_profit_pct=args.partial_take_profit,
+            partial_take_profit_ratio=args.partial_size,
         )
         if trade is None:
             skipped += 1          # 剩余 K线不足持有期, 无法模拟 (尾部信号)
@@ -389,6 +397,8 @@ if results_all:
           f"移动止损 {summary['trailing_stop_count']} 笔 ({summary['trailing_stop_rate']}%) | "
           f"到期平仓 {summary['expired_count']} 笔 ({summary['expired_rate']}%)")
     print(f"胜率(实际盈亏>0): {summary['win_rate']}% ({summary['win_count']}/{summary['total']})")
+    if summary.get("partial_count"):
+        print(f"其中分批落袋: {summary['partial_count']} 笔 ({summary['partial_rate']}%)")
     print(f"均收益: {summary['avg_return']:+.2f}% | 中位: {summary['median_return']:+.2f}% | "
           f"最大: {summary['best_return']:+.2f}% | 最小: {summary['worst_return']:+.2f}%")
     print(f"平均盈利: {summary['avg_win']:+.2f}% | 平均亏损: {summary['avg_loss']:+.2f}%")
@@ -413,12 +423,14 @@ if results_all:
         md.append(f"| 止盈 | {args.target}% (盘中最高价触及) |\n")
         md.append(f"| 止损 | {args.stop}% (盘中最低价触及) |\n")
         md.append(f"| 移动止损 | {('浮盈峰值 ≥ ' + str(args.trailing_activate) + '% 后回撤 ' + str(int(args.trailing_drawdown * 100)) + '% 即走') if args.trailing_activate > 0 else '未启用'} |\n")
+        md.append(f"| 分批止盈 | {('浮盈 ≥ ' + str(args.partial_take_profit) + '% 卖 ' + str(int(args.partial_size * 100)) + '%, 剩余止损移到成本价') if args.partial_take_profit > 0 else '未启用'} |\n")
         md.append(f"| 入场口径 | {args.entry} |\n")
         md.append(f"| 成交笔数 | {summary['total']} |\n")
         md.append(f"| 胜率 (实际盈亏>0) | **{summary['win_rate']}%** ({summary['win_count']}/{summary['total']}) |\n")
         md.append(f"| 止盈率 | {summary['take_profit_rate']}% ({summary['take_profit_count']}) |\n")
         md.append(f"| 止损率 | {summary['stop_loss_rate']}% ({summary['stop_loss_count']}) |\n")
         md.append(f"| 移动止损率 | {summary['trailing_stop_rate']}% ({summary['trailing_stop_count']}) |\n")
+        md.append(f"| 分批落袋笔数 | {summary.get('partial_count', 0)} ({summary.get('partial_rate', 0)}%) |\n")
         md.append(f"| 到期平仓率 | {summary['expired_rate']}% ({summary['expired_count']}) |\n")
         md.append(f"| 均收益 | {summary['avg_return']:+.2f}% |\n")
         md.append(f"| 中位收益 | {summary['median_return']:+.2f}% |\n")

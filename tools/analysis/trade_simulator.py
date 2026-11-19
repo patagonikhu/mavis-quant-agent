@@ -1,11 +1,12 @@
 """
-trade_simulator.py — 回测交易模拟 (止盈 / 止损 / 移动止损)
+trade_simulator.py — 回测交易模拟 (止盈 / 止损 / 移动止损 / 分批止盈)
 
 口径 (2026-11-19 用户拍板, 全项目回测统一):
   - 入场后 N 个交易日内, 盘中最高价触及 +止盈%  → 止盈成交
   - 入场后 N 个交易日内, 盘中最低价触及 -止损%  → 止损成交
   - 浮盈峰值达 +激活% 后转「保护模式」: 保护价 = 入场价 × (1 + 峰值浮盈 × 回撤比例)
     盘中最低价跌破保护价 → 移动止损成交 (把浮盈锁住)
+  - 浮盈达 +分批止盈% → 卖出 指定比例 落袋, **剩余仓位止损上移到成本价** (保本)
   - 都没触及                                  → 第 N 个交易日收盘价平仓 (到期)
   - 同日既触及止盈又触及止损                  → 保守按止损 (盘中先后不可知)
   - 胜率 = 实际盈亏 > 0 的比例
@@ -65,6 +66,8 @@ def simulate_trade(
     entry_mode: str = ENTRY_NEXT_OPEN,
     trailing_activation_pct: float = 0.0,
     trailing_drawdown_ratio: float = DEFAULT_TRAILING_DRAWDOWN_RATIO,
+    partial_take_profit_pct: float = 0.0,
+    partial_take_profit_ratio: float = 0.5,
 ) -> dict | None:
     """按路径逐日模拟一笔交易, 返回实际可拿到的结果。
 
@@ -72,11 +75,13 @@ def simulate_trade(
         kline: 升序日K (含 open/high/low/close/trade_date)
         signal_index: 信号 K 线下标
         holding_days: 最多持有交易日数
-        take_profit_pct: 止盈百分比 (正数, 如 5.0 = +5%)
+        take_profit_pct: 总止盈百分比 (正数, 如 5.0 = +5%)
         stop_loss_pct: 止损百分比 (正数, 如 3.0 = -3%)
         entry_mode: ENTRY_NEXT_OPEN (信号次日开盘) / ENTRY_SIGNAL_CLOSE (信号当日收盘)
         trailing_activation_pct: 浮盈峰值达该值 (%) 才启用移动止损; 0 = 不启用
         trailing_drawdown_ratio: 从浮盈峰值回撤多少就卖 (0.5 = 回撤一半)
+        partial_take_profit_pct: 分批止盈触发值 (%); 0 = 不启用
+        partial_take_profit_ratio: 触发时卖出多少比例 (0.5 = 卖一半)
 
     Returns:
         交易结果 dict; 窗口不足 (剩余 K线 < holding_days) 时返回 None
@@ -104,10 +109,15 @@ def simulate_trade(
     take_profit_price = entry_price * (1 + take_profit_pct / 100)
     stop_loss_price = entry_price * (1 - stop_loss_pct / 100)
     trailing_enabled = trailing_activation_pct > 0
+    partial_enabled = partial_take_profit_pct > 0
+    partial_price = entry_price * (1 + partial_take_profit_pct / 100) if partial_enabled else None
 
     max_gain_pct = 0.0
     max_drawdown_pct = 0.0
     peak_gain_pct = 0.0        # 到**前一日收盘**为止的浮盈峰值 (实盘只能挂昨天的价)
+    partial_done = False
+    partial_ratio = 0.0         # 已落袋的仓位比例 (0 = 没分批)
+    realized_return_pct = 0.0   # 分批已落袋部分的加权收益贡献 (%)
 
     for bar_index in range(first_check_index, last_check_index + 1):
         bar = kline[bar_index]
@@ -116,24 +126,33 @@ def simulate_trade(
         max_gain_pct = max(max_gain_pct, (day_high / entry_price - 1) * 100)
         max_drawdown_pct = min(max_drawdown_pct, (day_low / entry_price - 1) * 100)
 
+        # 分批落袋后, 剩余仓位的止损价上移到**成本价** (保本)
+        stop_price_now = entry_price if partial_done else stop_loss_price
+
         # 保护价基于前一日收盘时的浮盈峰值 (今天的新高还没发生, 挂不了单)
         guard_price = None
         if trailing_enabled and peak_gain_pct >= trailing_activation_pct:
             guard_price = entry_price * (1 + peak_gain_pct * trailing_drawdown_ratio / 100)
 
         # 同日双触 → 保守按止损 (盘中先后不可知, 宁可低估)
-        if day_low <= stop_loss_price:
+        if day_low <= stop_price_now:
             return _make_result(kline, entry_index, entry_price, bar_index,
-                                stop_loss_price, EXIT_STOP_LOSS,
-                                max_gain_pct, max_drawdown_pct)
+                                stop_price_now, EXIT_STOP_LOSS,
+                                max_gain_pct, max_drawdown_pct, realized_return_pct, partial_ratio)
         if day_high >= take_profit_price:
             return _make_result(kline, entry_index, entry_price, bar_index,
                                 take_profit_price, EXIT_TAKE_PROFIT,
-                                max_gain_pct, max_drawdown_pct)
+                                max_gain_pct, max_drawdown_pct, realized_return_pct, partial_ratio)
         if guard_price is not None and day_low <= guard_price:
             return _make_result(kline, entry_index, entry_price, bar_index,
                                 guard_price, EXIT_TRAILING_STOP,
-                                max_gain_pct, max_drawdown_pct)
+                                max_gain_pct, max_drawdown_pct, realized_return_pct, partial_ratio)
+
+        # 分批止盈: 卖一部分锁住浮盈, 剩余仓位止损上移到成本价继续持有
+        if partial_enabled and not partial_done and day_high >= partial_price:
+            realized_return_pct = partial_take_profit_ratio * partial_take_profit_pct
+            partial_ratio = partial_take_profit_ratio
+            partial_done = True
 
         # 收盘后更新峰值 (明天才能据此挂保护单)
         peak_gain_pct = max(peak_gain_pct, (day_high / entry_price - 1) * 100)
@@ -143,11 +162,20 @@ def simulate_trade(
     exit_price = float(kline[exit_index]["close"])
     return _make_result(kline, entry_index, entry_price, exit_index,
                         exit_price, EXIT_EXPIRED,
-                        max_gain_pct, max_drawdown_pct)
+                        max_gain_pct, max_drawdown_pct, realized_return_pct, partial_ratio)
 
 
 def _make_result(kline, entry_index, entry_price, exit_index, exit_price,
-                 exit_reason, max_gain_pct, max_drawdown_pct) -> dict:
+                 exit_reason, max_gain_pct, max_drawdown_pct,
+                 realized_return_pct=0.0, partial_ratio=0.0) -> dict:
+    """组装结果 dict。
+
+    分批时: 总收益 = 已落袋部分 (realized_return_pct, 已按比例加权)
+          + 剩余仓位收益 × (1 - partial_ratio)
+    """
+    remaining_ratio = 1.0 - partial_ratio
+    final_return_pct = (exit_price / entry_price - 1) * 100
+    total_return_pct = realized_return_pct + final_return_pct * remaining_ratio
     return {
         "entry_date": _bar_date(kline[entry_index]),
         "entry_price": round(entry_price, 4),
@@ -155,11 +183,15 @@ def _make_result(kline, entry_index, entry_price, exit_index, exit_price,
         "exit_price": round(exit_price, 4),
         "exit_reason": exit_reason,
         "exit_reason_label": _REASON_LABEL.get(exit_reason, exit_reason),
-        "return_pct": round((exit_price / entry_price - 1) * 100, 3),
+        "return_pct": round(total_return_pct, 3),
         "holding_days": exit_index - entry_index + 1,
         "max_gain_pct": round(max_gain_pct, 3),
         "max_drawdown_pct": round(max_drawdown_pct, 3),
+        "partial_ratio": round(partial_ratio, 4),
+        "realized_return_pct": round(realized_return_pct, 3),
+        "remaining_return_pct": round(final_return_pct * remaining_ratio, 3),
     }
+
 
 
 def summarize_trades(trades: list[dict]) -> dict:
@@ -178,6 +210,7 @@ def summarize_trades(trades: list[dict]) -> dict:
     reasons = {}
     for t in trades:
         reasons[t["exit_reason"]] = reasons.get(t["exit_reason"], 0) + 1
+    partial_count = sum(1 for t in trades if t.get("partial_ratio", 0) > 0)
 
     return {
         "total": total,
@@ -200,4 +233,6 @@ def summarize_trades(trades: list[dict]) -> dict:
         "expired_rate": round(reasons.get(EXIT_EXPIRED, 0) / total * 100, 1),
         "avg_win": round(sum(wins) / len(wins), 3) if wins else 0.0,
         "avg_loss": round(sum(losses) / len(losses), 3) if losses else 0.0,
+        "partial_count": partial_count,
+        "partial_rate": round(partial_count / total * 100, 1),
     }
