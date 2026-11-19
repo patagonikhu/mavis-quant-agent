@@ -221,6 +221,29 @@ def compute_factor_history(ctx, lookback: int = 60,
         _row["moneyflow_net_5d"] = _v[0] if _v else None
         _row["moneyflow_ratio_5d"] = _v[1] if _v else None
 
+    # 2026-11-19 加: 成交额放大率 (前 20 个交易日累计成交额 ÷ 再前 20 个交易日累计成交额)
+    #   含义 = 资金参与度在放大 (>1) 还是萎缩 (<1)
+    #   实测 (12,566 笔 A→M 事件, 剔除大涨日): 6 个「资金/参与度」候选里**唯一单调**的 →
+    #   Q5 (放大最猛) 胜率 59.1% / 均收益 +0.582%, Q1 (最冷) 55.1% / +0.193%
+    #   ⚠️ 是 6 个候选里挑出来的 → 有多重比较偏差, **未做样本外验证** → 列上不参与任何判定
+    _amt_by_idx = [k.get("amount") for k in kline]
+    _kline_start = len(kline) - len(dates)
+    _date_to_i = {d.replace("-", "")[:8]: i for i, d in enumerate(dates)}
+    _amp_window = 20
+    for _row in rows:
+        _d = str(_row.get("date", "")).replace("-", "")[:8]
+        _i = _date_to_i.get(_d)
+        if _i is None:
+            _row["turnover_amplification"] = None
+            continue
+        _ki = _kline_start + _i
+        _recent = [a for a in _amt_by_idx[max(0, _ki - _amp_window):_ki] if a]
+        _prev = [a for a in _amt_by_idx[max(0, _ki - _amp_window * 2):max(0, _ki - _amp_window)] if a]
+        if len(_recent) < 5 or len(_prev) < 5 or sum(_prev) <= 0:
+            _row["turnover_amplification"] = None
+            continue
+        _row["turnover_amplification"] = round(sum(_recent) / sum(_prev), 3)
+
     # 2026-11-05 删: post-process 计算连续 Accum 天数 (accum_days_daily/weekly)。
     #   原「A天(日/周)」列已改为「威科夫强度」列 (m/m1/m2/A/D), 该字段无消费方。
 

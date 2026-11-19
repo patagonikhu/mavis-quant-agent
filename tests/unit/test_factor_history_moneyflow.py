@@ -101,3 +101,49 @@ def test_compute_factor_history_has_moneyflow_fields():
     assert "moneyflow_ratio_5d" in src
     assert "batch_load_moneyflow" in src
     assert "moneyflow_ratio_pct" in src
+
+
+def test_turnover_amplification_column():
+    """成交额放大率列: 前20日累计成交额 ÷ 再前20日累计成交额"""
+    from tools.render.report_renderer import FACTOR_HISTORY_HEADER, FACTOR_HISTORY_SEP
+    assert "成交额放大率" in FACTOR_HISTORY_HEADER
+    assert FACTOR_HISTORY_HEADER.count("|") == FACTOR_HISTORY_SEP.count("|")
+
+
+def test_turnover_amplification_position():
+    """放在「资金流占比」之后、「MA斜率」之前 (资金面指标聚在一起)"""
+    from tools.render.report_renderer import FACTOR_HISTORY_HEADER
+    cols = [c.strip() for c in FACTOR_HISTORY_HEADER.strip("|").split("|")]
+    assert cols.index("资金流占比") < cols.index("成交额放大率") < cols.index("MA5/20斜率(%/日)")
+
+
+def test_turnover_amplification_format():
+    """渲染: 倍数 + 档位着色 (>=1.3 绿 / <0.8 红)"""
+    from tools.render.report_renderer import _format_factor_row
+    base = {"date": "20261118", "close": 574.0,
+            "wyckoff_daily": ("A", "x"), "wyckoff_weekly": ("M", "y"),
+            "ma5_slope": None, "ma20_slope": None}
+    hot = _format_factor_row([{**base, "turnover_amplification": 1.85}], 0)
+    cold = _format_factor_row([{**base, "turnover_amplification": 0.62}], 0)
+    mid = _format_factor_row([{**base, "turnover_amplification": 1.10}], 0)
+    assert "🟢1.85×" in hot
+    assert "🔴0.62×" in cold
+    assert "1.10×" in mid and "🟢" not in mid
+
+
+def test_turnover_amplification_missing_shows_dash():
+    from tools.render.report_renderer import _format_factor_row
+    base = {"date": "20261118", "close": 574.0,
+            "wyckoff_daily": ("A", "x"), "wyckoff_weekly": ("M", "y"),
+            "ma5_slope": None, "ma20_slope": None}
+    line = _format_factor_row([base], 0)
+    assert line is not None
+    assert "×" not in line
+
+
+def test_compute_factor_history_has_turnover_amplification():
+    import inspect
+    from tools.analysis import analysis_result_signals as m
+    src = inspect.getsource(m.compute_factor_history)
+    assert "turnover_amplification" in src
+    assert "_amp_window" in src
