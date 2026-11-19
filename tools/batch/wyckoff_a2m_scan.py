@@ -25,6 +25,10 @@ import os
 import pandas as pd
 from pathlib import Path
 from tools.storage.store import DataStore
+# 2026-11-19: 龙头判定下沉到 L2 分析层 (回测也要用同一口径 → 不能各写一份)
+from tools.analysis.industry_position import (
+    is_industry_leader as _is_industry_leader,
+)
 
 
 # 数据陈旧门槛 (2026-11-18 加): 退市 / 长期停牌票
@@ -275,21 +279,6 @@ TIER_OVERRIDE_KEYS = (
     "industry_pos_rank",
     "industry_pos_pctile",
 )
-
-
-def _is_industry_leader(pos: dict, rank_thr: int) -> bool:
-    """strict 档判定: 行业内**总市值名次**和**流通市值名次**都要 ≤ rank_thr
-
-    2026-11-16 用户定调: 「流通市值也要前三才行」→ 两个口径都得是行业前列。
-    缺任一名次 (窗口末日没市值 / 流通市值缺失) → 判定不了 → 不算 strict。
-    """
-    if not pos or rank_thr <= 0:
-        return False
-    total_rank = pos.get("market_value_rank")
-    circ_rank = pos.get("circulating_value_rank")
-    if not total_rank or not circ_rank:
-        return False
-    return total_rank <= rank_thr and circ_rank <= rank_thr
 
 
 def _hit_row(r: dict, basic: dict, args) -> str:

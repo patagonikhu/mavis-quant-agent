@@ -13,9 +13,16 @@ batch_backtest.py — 信号回测引擎 (SQLite 缓存版)
   - 胜率 = 实际盈亏 > 0 的比例
   ⛔ 不用「未来 N 天最高涨幅」当收益 (先跌 20% 再涨 50% 拿不到 +50%)
 
+样本口径 (2026-11-19 用户拍板): **只测行业龙头** (SW2021 L3)
+  - --industry-leader-rank 3 (默认): 总市值名次 AND 流通市值名次 都 ≤ 3
+  - --industry-leader-pctile 10: 总市值分位 ≤ 10% (与名次口径互斥)
+  - --industry-leader-rank 0: 不过滤 (全池都测)
+  ⚠️ 排名用当前 120 交易日窗口 → 过滤历史 = 未来函数偏差 (略偏乐观)
+
 用法:
   python tools/batch/batch_backtest.py --signal Accumulation --days 20 --target 5 --stop 3
   python tools/batch/batch_backtest.py --signal Markup --signal Distribution --days 20
+  python tools/batch/batch_backtest.py --signal Accumulation --all --industry-leader-pctile 10
 
 可用信号 (2026-11-09): Accumulation / Markup / Distribution / Markdown (走 wy_stage 列)
 已下线: 子事件 (Spring/LPS/EVR/SOS/...) 与 boll: / bbw: 前缀 (缓存列已删, 传入即报错)
@@ -37,6 +44,12 @@ ap.add_argument("--target", type=float, default=5.0, help="止盈%% (默认5%%)"
 ap.add_argument("--stop", type=float, default=3.0, help="止损%% (默认3%%)")
 ap.add_argument("--entry", choices=["next_open", "signal_close"], default="next_open",
                 help="入场口径: next_open=信号次日开盘 (默认) / signal_close=信号当日收盘")
+ap.add_argument("--industry-leader-rank", type=int, default=None,
+                help="只测行业龙头: 行业内总市值名次 AND 流通市值名次 都要 ≤ 该值 "
+                     "(默认 3 = 行业前三名; 0=不过滤, 全池都测)")
+ap.add_argument("--industry-leader-pctile", type=float, default=None,
+                help="只测行业龙头 (分位口径, 与 --industry-leader-rank 互斥): "
+                     "行业内总市值分位 ≤ 该 %% (默认不用)")
 ap.add_argument("--lookback", type=int, default=5, help="回看年数 (默认5)")
 
 ap.add_argument("--codes", nargs="+", default=None)
@@ -115,6 +128,66 @@ elif args.codes:
 else:
     wl = DataStore.load_watchlist()["stocks"]
     CODES = [s["code"] for s in wl if s.get("list_type") == "持仓"]
+
+# ── 龙头过滤 (2026-11-19 用户: 「回测只测龙头, 杂毛没意义」) ──
+def _filter_industry_leaders(codes: list[str], rank_thr: int, pctile_thr: float) -> list[str]:
+    """只留行业龙头 (L3, SW2021)。
+
+    名次口径 (rank_thr > 0): 总市值名次 AND 流通市值名次 都要 ≤ rank_thr
+    分位口径 (pctile_thr > 0): 总市值分位 ≤ pctile_thr %
+    判定不了行业地位 (不在成分表 / 窗口末日没市值) → 剔除 (跟 a2m strict 档同口径)
+
+    ⚠️ 排名用**当前**窗口 (最近 120 交易日) → 拿它过滤 5 年历史 = 未来函数偏差:
+       当年龙头但现在衰落的票被剔, 当年杂毛但现在龙头的票被留 → 结果略偏乐观。
+    """
+    from tools.analysis.industry_position import (
+        compute_industry_market_cap_ranks,
+        is_industry_leader,
+        is_industry_leader_by_percentile,
+    )
+    if not codes:
+        return []
+    pos_map = compute_industry_market_cap_ranks(codes)
+    kept, n_unknown = [], 0
+    for c in codes:
+        pos = pos_map.get(c)
+        if not pos:
+            n_unknown += 1
+            continue
+        if rank_thr > 0:
+            ok = is_industry_leader(pos, rank_thr)
+        else:
+            ok = is_industry_leader_by_percentile(pos, pctile_thr)
+        if ok:
+            kept.append(c)
+    if n_unknown:
+        print(f"⚠️  {n_unknown} 只判定不了行业地位 (不在 SW2021 成分表 / 窗口末日没市值) → 已剔除")
+    return kept
+
+
+if args.industry_leader_rank is not None and args.industry_leader_pctile is not None:
+    print("❌ --industry-leader-rank 与 --industry-leader-pctile 互斥 (名次 vs 分位, "
+          "同时生效 = 门槛含义随行业规模漂移) → 只留一个")
+    sys.exit(1)
+
+# 门槛解析: 两个都没传 → 默认「行业前三名」(名次口径双市值)
+if args.industry_leader_pctile is not None:
+    leader_rank, leader_pctile = 0, args.industry_leader_pctile
+elif args.industry_leader_rank is not None:
+    leader_rank, leader_pctile = args.industry_leader_rank, 0.0
+else:
+    leader_rank, leader_pctile = 3, 0.0
+
+if leader_rank > 0 or leader_pctile > 0:
+    _before = len(CODES)
+    CODES = _filter_industry_leaders(CODES, leader_rank, leader_pctile)
+    _gate = (f"行业总市值+流通市值名次 ≤ {leader_rank}"
+             if leader_rank > 0
+             else f"行业总市值分位 ≤ {leader_pctile}%")
+    print(f"龙头过滤 ({_gate}): {_before} → {len(CODES)} 只")
+    print("⚠️  排名用当前 120 交易日窗口 → 过滤 5 年历史存在未来函数偏差 (略偏乐观)")
+else:
+    print(f"龙头过滤: 关闭 (全池 {len(CODES)} 只)")
 
 print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | 止损 {args.stop}% | 入场 {args.entry}")
 print(f"信号: {args.signals}")

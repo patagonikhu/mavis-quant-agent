@@ -258,6 +258,47 @@ def compute_industry_market_cap_ranks(codes: list[str],
     return out
 
 
+def is_industry_leader(pos: dict, rank_thr: int) -> bool:
+    """行业内**龙头**判定 (名次口径): 总市值名次 + 流通市值名次 都要 ≤ rank_thr
+
+    2026-11-19 从 tools/batch/wyckoff_a2m_scan.py 下沉到本模块:
+      回测 (t-backtest) 也要用同一套「只测龙头」口径 → 放 L2 分析层,
+      避免扫描器和回测各写一份判定逻辑 (两份必然漂)。
+
+    缺任一名次 (窗口末日没市值 / 流通市值缺失) → 判定不了 → 不算龙头。
+
+    Args:
+        pos:      compute_industry_market_cap_ranks 返回的单票 dict
+        rank_thr: 名次上限 (≤0 = 不限, 调用方别传进来)
+    """
+    if not pos or rank_thr <= 0:
+        return False
+    total_rank = pos.get("market_value_rank")
+    circ_rank = pos.get("circulating_value_rank")
+    if not total_rank or not circ_rank:
+        return False
+    return total_rank <= rank_thr and circ_rank <= rank_thr
+
+
+def is_industry_leader_by_percentile(pos: dict, pctile_thr: float) -> bool:
+    """行业内**龙头**判定 (分位口径): 总市值分位 ≤ pctile_thr (%)
+
+    ⚠️ 与名次口径**互斥**: 分位是**相对**口径 —— 10 只行业「前 10%」只进第 1 名,
+    30 只行业进前 3 名, 50 只行业进前 5 名 → 门槛含义随行业规模漂移。
+    名次是绝对口径 (行业 3 家还是 30 家, 前 3 名就是前 3 名)。
+
+    Args:
+        pos:        compute_industry_market_cap_ranks 返回的单票 dict
+        pctile_thr: 分位上限 % (≤0 = 不限)
+    """
+    if not pos or pctile_thr <= 0:
+        return False
+    percentile = pos.get("market_value_percentile")
+    if percentile is None:
+        return False
+    return percentile <= pctile_thr
+
+
 def compute_industry_position(code: str, industry: str | None = None,
                               trading_days: int = 120,
                               level: str = INDUSTRY_LEVEL) -> dict:
