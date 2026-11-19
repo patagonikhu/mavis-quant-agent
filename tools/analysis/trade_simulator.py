@@ -7,6 +7,8 @@ trade_simulator.py — 回测交易模拟 (止盈 / 止损 / 移动止损 / 分�
   - 浮盈峰值达 +激活% 后转「保护模式」: 保护价 = 入场价 × (1 + 峰值浮盈 × 回撤比例)
     盘中最低价跌破保护价 → 移动止损成交 (把浮盈锁住)
   - 浮盈达 +分批止盈% → 卖出 指定比例 落袋, **剩余仓位止损上移到成本价** (保本)
+  - 浮盈达 +观察激活% → **次日起**进入观察期, 收盘价满足「苗头不对」→ 离场
+    (ma_break=跌破MA5 / down_day=连涨中断 / breakeven=跌回成本价)
   - 都没触及                                  → 第 N 个交易日收盘价平仓 (到期)
   - 同日既触及止盈又触及止损                  → 保守按止损 (盘中先后不可知)
   - 胜率 = 实际盈亏 > 0 的比例
@@ -43,14 +45,26 @@ ENTRY_SIGNAL_CLOSE = "signal_close"
 EXIT_TAKE_PROFIT = "take_profit"
 EXIT_STOP_LOSS = "stop_loss"
 EXIT_TRAILING_STOP = "trailing_stop"
+EXIT_OBSERVE_EXIT = "observe_exit"
 EXIT_EXPIRED = "expired"
 
 _REASON_LABEL = {
     EXIT_TAKE_PROFIT: "止盈",
     EXIT_STOP_LOSS: "止损",
     EXIT_TRAILING_STOP: "移动止损",
+    EXIT_OBSERVE_EXIT: "苗头不对走",
     EXIT_EXPIRED: "到期平仓",
 }
+
+# 观察期离场 (主观「苗头不对」的量化版本):
+#   浮盈达 +激活% → **次日起**进入观察, 收盘价满足条件 → 卖 (按收盘价)
+#   ma_break  : 收盘价跌破 MA5 (短期均线破位 = 上涨节奏断了)
+#   down_day  : 收盘价低于前一日收盘 (连涨中断)
+#   breakeven : 收盘价跌回入场价 (保本出局, 这笔不亏)
+OBSERVE_MA_BREAK = "ma_break"
+OBSERVE_DOWN_DAY = "down_day"
+OBSERVE_BREAKEVEN = "breakeven"
+OBSERVE_MODES = (OBSERVE_MA_BREAK, OBSERVE_DOWN_DAY, OBSERVE_BREAKEVEN)
 
 
 def _bar_date(bar: dict) -> str:
@@ -68,6 +82,8 @@ def simulate_trade(
     trailing_drawdown_ratio: float = DEFAULT_TRAILING_DRAWDOWN_RATIO,
     partial_take_profit_pct: float = 0.0,
     partial_take_profit_ratio: float = 0.5,
+    observe_activation_pct: float = 0.0,
+    observe_exit_mode: str = OBSERVE_MA_BREAK,
 ) -> dict | None:
     """按路径逐日模拟一笔交易, 返回实际可拿到的结果。
 
@@ -82,6 +98,8 @@ def simulate_trade(
         trailing_drawdown_ratio: 从浮盈峰值回撤多少就卖 (0.5 = 回撤一半)
         partial_take_profit_pct: 分批止盈触发值 (%); 0 = 不启用
         partial_take_profit_ratio: 触发时卖出多少比例 (0.5 = 卖一半)
+        observe_activation_pct: 观察期激活值 (%); 浮盈达该值后**次日**起看「苗头不对」; 0 = 不启用
+        observe_exit_mode: 苗头不对的判定 (ma_break / down_day / breakeven), 按**收盘价**判
 
     Returns:
         交易结果 dict; 窗口不足 (剩余 K线 < holding_days) 时返回 None
@@ -118,6 +136,9 @@ def simulate_trade(
     partial_done = False
     partial_ratio = 0.0         # 已落袋的仓位比例 (0 = 没分批)
     realized_return_pct = 0.0   # 分批已落袋部分的加权收益贡献 (%)
+    observe_enabled = observe_activation_pct > 0
+    observe_price = entry_price * (1 + observe_activation_pct / 100) if observe_enabled else None
+    observe_from_index = None    # 浮盈达激活值的**次日**才看苗头 (用户原话「隔天苗头不对」)
 
     for bar_index in range(first_check_index, last_check_index + 1):
         bar = kline[bar_index]
@@ -154,6 +175,16 @@ def simulate_trade(
             partial_ratio = partial_take_profit_ratio
             partial_done = True
 
+        # 观察期: 浮盈达激活值 → 次日起看「苗头不对」(收盘价判定, 模拟人工看盘)
+        if observe_enabled and observe_from_index is None and day_high >= observe_price:
+            observe_from_index = bar_index + 1
+        if observe_from_index is not None and bar_index >= observe_from_index:
+            close_price = float(bar["close"])
+            if _observe_triggered(kline, bar_index, entry_price, observe_exit_mode):
+                return _make_result(kline, entry_index, entry_price, bar_index,
+                                    close_price, EXIT_OBSERVE_EXIT,
+                                    max_gain_pct, max_drawdown_pct, realized_return_pct, partial_ratio)
+
         # 收盘后更新峰值 (明天才能据此挂保护单)
         peak_gain_pct = max(peak_gain_pct, (day_high / entry_price - 1) * 100)
 
@@ -163,6 +194,28 @@ def simulate_trade(
     return _make_result(kline, entry_index, entry_price, exit_index,
                         exit_price, EXIT_EXPIRED,
                         max_gain_pct, max_drawdown_pct, realized_return_pct, partial_ratio)
+
+
+def _observe_triggered(kline: list[dict], bar_index: int, entry_price: float,
+                       mode: str) -> bool:
+    """「苗头不对」的收盘价判定 (三种可量化版本)
+
+    ma_break  : 收盘价跌破 MA5 (短期均线破位 = 上涨节奏断了)
+    down_day  : 收盘价低于前一日收盘 (连涨中断)
+    breakeven : 收盘价跌回入场价 (保本出局)
+    """
+    close_price = float(kline[bar_index]["close"])
+    if mode == OBSERVE_BREAKEVEN:
+        return close_price <= entry_price
+    if mode == OBSERVE_DOWN_DAY:
+        if bar_index < 1:
+            return False
+        return close_price < float(kline[bar_index - 1]["close"])
+    # ma_break
+    if bar_index < 4:
+        return False
+    ma5 = sum(float(kline[i]["close"]) for i in range(bar_index - 4, bar_index + 1)) / 5.0
+    return close_price < ma5
 
 
 def _make_result(kline, entry_index, entry_price, exit_index, exit_price,
@@ -235,4 +288,6 @@ def summarize_trades(trades: list[dict]) -> dict:
         "avg_loss": round(sum(losses) / len(losses), 3) if losses else 0.0,
         "partial_count": partial_count,
         "partial_rate": round(partial_count / total * 100, 1),
+        "observe_exit_count": reasons.get(EXIT_OBSERVE_EXIT, 0),
+        "observe_exit_rate": round(reasons.get(EXIT_OBSERVE_EXIT, 0) / total * 100, 1),
     }

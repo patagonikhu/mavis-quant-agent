@@ -67,6 +67,12 @@ ap.add_argument("--partial-take-profit", type=float, default=0.0,
                 help="分批止盈触发值%%: 浮盈达该值先卖一部分 (0=不启用)")
 ap.add_argument("--partial-size", type=float, default=0.5,
                 help="分批止盈时卖出多少比例 (0.5=卖一半; 剩余仓位止损移到成本价)")
+ap.add_argument("--observe-activate", type=float, default=0.0,
+                help="观察期激活值%%: 浮盈达该值后**次日**起看「苗头不对」(0=不启用)")
+ap.add_argument("--observe-exit", choices=["ma_break", "down_day", "breakeven"],
+                default="ma_break",
+                help="「苗头不对」的判定 (按收盘价): ma_break=跌破MA5 / down_day=连涨中断 / "
+                     "breakeven=跌回成本价")
 ap.add_argument("--entry", choices=["next_open", "signal_close"], default="next_open",
                 help="入场口径: next_open=信号次日开盘 (默认) / signal_close=信号当日收盘")
 ap.add_argument("--industry-leader-rank", type=int, default=None,
@@ -221,8 +227,10 @@ _trailing_desc = (f"移动止损 ≥{args.trailing_activate}% 后回撤 {int(arg
                   if args.trailing_activate > 0 else "无移动止损")
 _partial_desc = (f"分批止盈 ≥{args.partial_take_profit}% 卖 {int(args.partial_size*100)}%"
                  if args.partial_take_profit > 0 else "无分批")
+_observe_desc = (f"观察期 ≥{args.observe_activate}% 次日起 {args.observe_exit}"
+                 if args.observe_activate > 0 else "无观察期")
 print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | "
-      f"止损 {args.stop}% | {_trailing_desc} | {_partial_desc} | 入场 {args.entry}")
+      f"止损 {args.stop}% | {_trailing_desc} | {_partial_desc} | {_observe_desc} | 入场 {args.entry}")
 if args.transition:
     _sig_desc = (f"A→M 转变日 ({args.transition}"
                  f"{', 每票只取第一次' if args.first_transition_only else ''})")
@@ -336,6 +344,8 @@ def backtest_one(code: str):
             trailing_drawdown_ratio=args.trailing_drawdown,
             partial_take_profit_pct=args.partial_take_profit,
             partial_take_profit_ratio=args.partial_size,
+            observe_activation_pct=args.observe_activate,
+            observe_exit_mode=args.observe_exit,
         )
         if trade is None:
             skipped += 1          # 剩余 K线不足持有期, 无法模拟 (尾部信号)
@@ -395,6 +405,7 @@ if results_all:
     print(f"离场构成: 止盈 {summary['take_profit_count']} 笔 ({summary['take_profit_rate']}%) | "
           f"止损 {summary['stop_loss_count']} 笔 ({summary['stop_loss_rate']}%) | "
           f"移动止损 {summary['trailing_stop_count']} 笔 ({summary['trailing_stop_rate']}%) | "
+          f"苗头不对 {summary.get('observe_exit_count', 0)} 笔 ({summary.get('observe_exit_rate', 0)}%) | "
           f"到期平仓 {summary['expired_count']} 笔 ({summary['expired_rate']}%)")
     print(f"胜率(实际盈亏>0): {summary['win_rate']}% ({summary['win_count']}/{summary['total']})")
     if summary.get("partial_count"):
@@ -424,6 +435,7 @@ if results_all:
         md.append(f"| 止损 | {args.stop}% (盘中最低价触及) |\n")
         md.append(f"| 移动止损 | {('浮盈峰值 ≥ ' + str(args.trailing_activate) + '% 后回撤 ' + str(int(args.trailing_drawdown * 100)) + '% 即走') if args.trailing_activate > 0 else '未启用'} |\n")
         md.append(f"| 分批止盈 | {('浮盈 ≥ ' + str(args.partial_take_profit) + '% 卖 ' + str(int(args.partial_size * 100)) + '%, 剩余止损移到成本价') if args.partial_take_profit > 0 else '未启用'} |\n")
+        md.append(f"| 观察期 (苗头不对) | {('浮盈 ≥ ' + str(args.observe_activate) + '% 次日起, 收盘价满足 ' + args.observe_exit + ' 即走') if args.observe_activate > 0 else '未启用'} |\n")
         md.append(f"| 入场口径 | {args.entry} |\n")
         md.append(f"| 成交笔数 | {summary['total']} |\n")
         md.append(f"| 胜率 (实际盈亏>0) | **{summary['win_rate']}%** ({summary['win_count']}/{summary['total']}) |\n")
