@@ -404,6 +404,12 @@ def action_moneyflow(start_date: str = "20211008", force: bool = False) -> int:
     print(f"  📋 续跑: 已完成 {len(done)} 个 trade_date (从 parquet metadata)")
 
     sd = datetime.strptime(start_date, "%Y%m%d")
+    # 已有 done 时: 只查最近 30 天窗口 (留余量重拉半拉日), 别每天扫 5 年日历
+    if done:
+        from datetime import timedelta
+        _from_done = datetime.strptime(max(done), "%Y%m%d") - timedelta(days=30)
+        if _from_done > sd:
+            sd = _from_done
     today = datetime.now()
     cal_data, _ = _safe_call(
         "trade_cal", exchange="SSE", is_open="1",
@@ -1205,6 +1211,13 @@ def print_data_freshness_summary() -> None:
     print(f"  K线 (OHLCV)        : {_max_date(HISTORY_DIR)}")
     print(f"  stk_factor (估值)  : {_max_date(STK_FACTOR_DIR)}")
     print(f"  financials (季报)  : {_max_end_date(FIN_DIR)}")
+    # 2026-11-19 加: 个股资金流 (moneyflow)
+    try:
+        from .caches.moneyflow_history import read_all_done_dates as _mf_done
+        _mf = _mf_done()
+        print(f"  moneyflow (资金流): {max(_mf) if _mf else '—'}")
+    except Exception as e:
+        print(f"  moneyflow (资金流): ❌ {type(e).__name__}")
     # 2026-11-11 加: 申万行业指数 (给行业算威科夫 stage 用)
     #   注意不能用 _max_date (它对目录只读 mtime 最新的 1 个文件);
     #   这里是 134 个行业各 1 文件 → 必须全扫
@@ -1258,6 +1271,7 @@ def detect_stale_flags() -> dict[str, bool]:
         "stk_factor": False,    # stk_factor 距今天 > 1 天 (2026-09-22 修 v6.2.4 重构漏接 auto)
         "etf": False,           # ETF K线距今天 > 1 天 (2026-10-14 加, SKILL.md 描述早就有但 sync.py 没接)
         "sw_index": False,      # 申万行业指数距今天 > 1 天 (2026-11-11 加)
+        "moneyflow": False,     # 个股资金流距今天 > 1 天 (2026-11-19 用户拍板进 auto)
     }
 
     # 1. K线 (每天必跑, 距今天 > 1 天就拉)
@@ -1406,7 +1420,32 @@ def detect_stale_flags() -> dict[str, bool]:
     except Exception:
         flags["etf"] = True  # 异常保守拉
 
-    # 6. 申万行业指数 (2026-11-11 加, 跟 etf 同节奏: 距今天 > 1 天就拉)
+    # 7. 个股资金流 moneyflow (2026-11-19 用户拍板进 auto, 跟 etf 同节奏)
+    #    额外查覆盖: 最新日期行数明显偏少 → 半拉 → 仍要拉
+    try:
+        from .caches.moneyflow_history import read_all_done_dates, read_rows_count_by_date
+        done = read_all_done_dates()
+        if not done:
+            flags["moneyflow"] = True  # 没数据, 必拉
+        else:
+            last = max(done)  # YYYYMMDD
+            last_dt = datetime.strptime(last, "%Y%m%d")
+            if (today - last_dt).days >= 1:
+                flags["moneyflow"] = True
+            else:
+                counts = read_rows_count_by_date()
+                if counts:
+                    vals = sorted(counts.values())
+                    median = vals[len(vals) // 2]
+                    n_last = counts.get(last, 0)
+                    if median and n_last < median * 0.7:
+                        flags["moneyflow"] = True
+                        print(f"  ⚠️ moneyflow 最新日期 {last} 只有 {n_last} 行 "
+                              f"(基准 {median}), 判定半拉 → 需重拉补齐")
+    except Exception:
+        flags["moneyflow"] = True  # 异常保守拉
+
+    # 8. 申万行业指数 (2026-11-11 加, 跟 etf 同节奏: 距今天 > 1 天就拉)
     #    额外查覆盖: 最新日期只有少数行业有数 → 半拉 → 仍要拉
     try:
         from .store import SW_INDEX_KLINE_DIR
@@ -1501,6 +1540,10 @@ def action_auto(force: bool = False, quiet: bool = False) -> int:
         from .store import sync_etf_basic, sync_etf_incremental
         sync_etf_basic()
         sync_etf_incremental()
+    if flags["moneyflow"]:
+        # 2026-11-19 加: 个股资金流进 auto (用户拍板) —— 每天 1 个交易日 1 次 call
+        print("  [6/7] --moneyflow (auto 检测到 stale)")
+        action_moneyflow()
     if flags["sw_index"]:
         # 2026-11-11 加: 申万行业指数段 auto 接入 (行业 stage 每天都要更新)
         print("  [5/7] --sw-index (auto 检测到 stale)")

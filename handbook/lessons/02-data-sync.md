@@ -878,3 +878,24 @@ Type: rule
 
 **apply when:** 任何要拉资金流 / 问「资金流入流出」的场合;
 任何估算 tushare 大数据源回补成本时 (**1 call/天 = 交易日数**, 别按票估)。
+
+### moneyflow 进 --auto (2026-11-19 用户拍板)
+
+用户问「sync data 每天都拉一下数据么」→ 首次建源时**没**进 auto (怕首轮 15 分钟回补被误触发),
+用户拍板「加进 --auto, 每天自动拉」。
+
+**实现** (跟 etf / sw_index 同款 stale 检测):
+- `detect_stale_flags()` 加 `moneyflow` flag: 已完成日距今天 ≥ 1 天 → 需跑
+- 额外半拉检测: 最新日期行数 < 基准中位数 × 70% → 需跑 (跟 stk_factor 同口径)
+- `action_auto()` 加 `if flags["moneyflow"]: action_moneyflow()`
+- `print_data_freshness_summary()` 加一行「moneyflow (资金流)」
+
+**增量窗口优化**: `action_moneyflow` 已有 done 时, 起始日取 `max(传入 start, 已完成日 - 30 天)`
+→ 每天只查最近 30 天窗口 (留余量重拉半拉日), **不每天扫 5 年日历**。
+实测: trade_cal 从 1241 天缩到 24 天, 每天实际 1~2 次 moneyflow call (含 EMPTY 重试)。
+
+⚠️ **T+1 可见性**: moneyflow 是盘后统计, 盘中拉当天返空 → 空不算失败, 不标 done, 次日自动补。
+(实测 2026-11-19 盘中跑 → EMPTY → 不标 done → 数据停在 20261118, 正确)
+
+**apply when:** 任何"某个数据源要不要进 auto"的决策 (进 auto 的判据 = 每日 1 call 以内 + 用户明确拍板);
+任何"回补完还要不要每次全扫"的优化 (用 done 窗口收敛)。
