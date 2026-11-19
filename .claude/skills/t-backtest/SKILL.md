@@ -1,6 +1,6 @@
 ---
 name: t-backtest
-description: 信号回测 — 扫描 N 年历史, 统计信号触发后未来 N 天最大涨幅命中率. 0 网络, 走 DataStore. 触发词: "回测"、"信号胜率"、"历史统计".
+description: 信号回测 — 扫描 N 年历史, 按「止盈+止损」双边模拟统计信号胜率. 0 网络, 走 DataStore. 触发词: "回测"、"信号胜率"、"历史统计".
 user-invocable: true
 allowed-tools:
   - Bash
@@ -10,6 +10,27 @@ allowed-tools:
 > 📐 新 Strategy: [`strategy_recipe.md`](../../strategy_recipe.md)
 
 > **单一事实源:** `tools/batch/batch_backtest.py` 模块 docstring(用法) + `--help`(参数 / 默认值)。SKILL.md 只保留"啥时候用 + 跑最小例子 + 关键约束"。
+
+## 🚨 交易口径 (2026-11-19 用户拍板, 强制, 全项目回测统一)
+
+**回测一律走 `tools/analysis/trade_simulator.py` 的双边模拟, 不许自己另算。**
+
+| 项 | 口径 |
+|---|---|
+| 入场 | 信号**次日开盘** (`--entry next_open`, 默认) |
+| 止盈 | 入场后 ≤N 个交易日内, 盘中**最高价**触及 **+5%** → 止盈成交 (`--target`) |
+| 止损 | 入场后 ≤N 个交易日内, 盘中**最低价**触及 **-3%** → 止损成交 (`--stop`) |
+| 到期 | 都没触及 → 第 N 个交易日**收盘价**平仓 |
+| 同日双触 | 保守按**止损** (盘中先后不可知) |
+| 持有期 | ≤20 个交易日 (`--days`, 默认 20) |
+| **胜率** | **实际盈亏 > 0 的比例** |
+
+⛔ **两种错法, 一律不许**:
+1. ❌ 「未来 N 天最高涨幅」当收益 —— 一只票先跌 20% 再涨回 +50%, 你拿不到 +50%
+2. ❌ 「N 天后收盘价 vs 买入价」当胜率 —— 掩盖了路径里的止损, 亏的票全记成「持有到期」
+
+> 旧口径的 `--threshold` 已删除 → 改用 `--target` (止盈位)。
+> 其它回测脚本 (blowout 业绩杀) 已同步同一口径, 见 `tools/batch/backtest_blowout.py`。
 
 ## 用法
 
@@ -21,12 +42,13 @@ allowed-tools:
 ... --signal Markup --signal Distribution
 
 # 关键参数
-... --days 30 --threshold 10  # 持仓 30 天, 涨幅阈值 10%
-... --lookback 5              # 回看 5 年
-... --codes 300274            # 指定股票
-... --all                     # 全 watchlist
-... --portfolio               # 仅持仓
-... --write-md                # 写 docs/backtest-*.md
+... --days 20 --target 5 --stop 3  # 持有 20 天, 止盈 +5%, 止损 -3%
+... --entry signal_close          # 改用信号当日收盘入场 (历史口径, 偏乐观)
+... --lookback 5                  # 回看 5 年
+... --codes 300274                # 指定股票
+... --all                         # 全 watchlist
+... --portfolio                   # 仅持仓
+... --write-md                    # 写 docs/backtest-*.md
 ```
 
 ## 关键约束
@@ -34,7 +56,7 @@ allowed-tools:
 - **0 网络**, 走 `DataStore` + `AnalysisEngine.analyze_history()` 入口 (不绕过)
 - **5 年 backfill**: 跑前先 `python -m tools.storage.sync --cache`
 - **缓存命中**: 7 只持仓 × 1250 天 × 7 strategy ≈ 3.5 分钟 (无 cache) / 秒级 (有 cache)
-- **信号类别**: 威科夫子事件 / 威科夫阶段 (Accumulation / Markup / Distribution)
+- **信号类别**: 威科夫阶段 (Accumulation / Markup / Distribution / Markdown)
 
 ## 🚫 本 skill 不做什么 (越界 = 违规)
 
@@ -43,10 +65,11 @@ allowed-tools:
 
 | ❌ 别做 | 为什么 |
 |---|---|
-| **不换信号 / 不改阈值** | 用户给哪个信号就回测哪个。结果难看 → 报告事实, **别自己调参重跑** (调参 = 改结论) |
+| **不换信号 / 不改止盈止损参数** | 用户给哪个信号、哪套参数就回测哪个。结果难看 → 报告事实, **别自己调参重跑** (调参 = 改结论) |
+| **不退回旧口径** | 「N 天后收盘价」/「未来 N 天最高涨幅」算胜率 → 用户 2026-11-19 明确否掉, 详见上面「交易口径」 |
 | **不加 `--write-md` / `--all` / `--portfolio`** | 用户没要就不加。想加 → 问一句, 等答复 |
 | **不跑 `/t-analyze` 或别的 skill** | 回测只出统计, 不出单只详报 |
-| **不改回测口径 / 缓存 schema** | 发现 cache 命中率异常 / 逻辑有问题 → **报告给用户**, 不自己改 |
+| **不改回测代码 / 缓存 schema** | 发现 cache 命中率异常 / 逻辑有问题 → **报告给用户**, 不自己改 |
 | **不静默跳过缺失日期** | 缺数据要**在结果里显式说明** (缺多少 / 影响哪段), 别让分母被偷换 |
 
 > ✅ **例外**: 上面「关键约束」里声明的 `sync --cache` 预热属本 skill 自身流程, 可以跑。
@@ -54,14 +77,14 @@ allowed-tools:
 > 通用原则见 CLAUDE.md「Skill 越界铁律」: 不改代码只报告 / 不追加用户没要的 flag / 不自己跑 sync。
 
 **📤 输出契约** (跑完 stdout 里就有, **别再去 grep md / 重算一遍**):
-- stdout 已有「命中数 / 缓存命中 / 达标率」
-- **按票明细要 `--write-md` 才落盘** —— 用户没要就别加, 也别自己再算一遍命中率
+- stdout 已有「成交笔数 / 缓存命中 / 离场构成 (止盈·止损·到期) / 胜率 / 均收益」
+- **按票明细要 `--write-md` 才落盘** —— 用户没要就别加, 也别自己再算一遍胜率
 
 ## 输出
 
-- stdout: 命中数 / 命中率 / 均涨幅
+- stdout: 成交笔数 / 止盈率 / 止损率 / 到期率 / **胜率 (实际盈亏>0)** / 均收益 / 平均持有天数
 - `--write-md`: `docs/backtest-{信号名}.md`
 
 ## 相关
 
-- `/t-analyze` / `/t-sync-data` / `tools/batch/batch_backtest.py` (回测引擎) / `tools/storage/caches/analysis.py` (分析结果缓存)
+- `/t-analyze` / `/t-sync-data` / `tools/batch/batch_backtest.py` (回测引擎) / `tools/analysis/trade_simulator.py` (交易模拟口径) / `tools/storage/caches/analysis.py` (分析结果缓存)

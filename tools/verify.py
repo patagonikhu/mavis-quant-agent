@@ -94,7 +94,10 @@ def _py(*args: str) -> list[str]:
 # ── L0 静态 ────────────────────────────────────────────────────────
 
 def l0_compile() -> tuple[bool, str]:
-    rc, out = _run(_py("-m", "compileall", "-q", "tools", "core"), timeout=120)
+    # 2026-11-19 修: 原来带 "core" 路径, 但本仓库从来没有 core/ 目录
+    #   (core/ 在对照项目 WyckoffTradingAgent) → compileall 报 "Can't list 'core'"
+    #   → 这一项从引入起 (aed5f11) 一直是红的, 真实语法错误被淹没。
+    rc, out = _run(_py("-m", "compileall", "-q", "tools"), timeout=120)
     return rc == 0, out.strip().splitlines()[-1] if rc else ""
 
 

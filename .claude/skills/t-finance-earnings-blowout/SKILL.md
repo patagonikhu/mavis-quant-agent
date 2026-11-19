@@ -54,7 +54,7 @@ bash tools/with_venv.sh python -m tools.batch.finance_earnings_blowout --dry-run
 - **0 网络**, 走 `DataStore.load_all_financials()` (financials parquet)
 - 全市场 13 季 5555 只 ~30 秒 (内存 pandas, 0 网络)
 - **不替代 `/t-analyze`**:仅命中 + 18 列全中文 md;详查看 `/t-analyze <code>`
-- **必设 -15% 止损 / +50% 止盈** (R3 抓启动期, 票波动大)
+- **止盈 +5% / 止损 -3%** (2026-11-19 全项目统一回测口径, 见 `tools/analysis/trade_simulator.py`)
 - 缺数据报错 "请先 `/t-sync-data --financials`"
 
 ## 🚫 本 skill 不做什么 (越界 = 违规)

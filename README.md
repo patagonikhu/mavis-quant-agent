@@ -14,7 +14,7 @@
 | `/t-analyze <code> [name]` | 单只详报 (7 section: 因子矩阵 + 威科夫阶段详情) | `/t-analyze 688256 寒武纪` |
 | `/t-analyze --all` | 批量扫 watchlist 全部 (持仓 + 自选 + blowout M 阶段), 写 `docs/{portfolio,watchlist,blowout}/analyze-*.md`, buy/sell 汇总走 stdout | `/t-analyze --all` |
 | `/t-sync-data [flag]` | **唯一数据同步入口 (v6.2.5)** — 7 flag 正交: --kline/--stk-factor/--stock-basic/--financials/--cache/--meta/--all-data, 默认 --auto 智能检测 | `/t-sync-data --auto` |
-| `/t-backtest <signal>` | 信号回测 — 5年历史扫描 + 30日最大涨幅命中率 (走 analysis_cache 缓存) | `/t-backtest --signal Accumulation --threshold 10` |
+| `/t-backtest <signal>` | 信号回测 — 5年历史扫描 + 止盈/止损双边模拟胜率 (走 analysis_cache 缓存) | `/t-backtest --signal Accumulation --days 20 --target 5 --stop 3` |
 | `/t-wyckoff-a2m` | 全市场 A→M 扫描 (威科夫积累期→拉升期) | `/t-wyckoff-a2m` |
 | `/t-etf-wyckoff-a2m` | ETF 版 A→M 扫描 | `/t-etf-wyckoff-a2m` |
 | `/t-finance-earnings-blowout` | Earnings Blowout 财季炸裂扫描 (R3 v6.2.7 启动期反转信号), 找 3 年内涨 10 倍的"10x 票"启动期 | `/t-finance-earnings-blowout --top-np-jump 30` |
@@ -34,7 +34,8 @@
 /t-analyze --all              # 全 watchlist + 写 docs/{portfolio,watchlist,blowout}/analyze-*.md
 
 # 信号回测（走 analysis_cache 缓存，命中行 0.5s 出结果）
-/t-backtest --signal Accumulation --days 30 --threshold 10 --portfolio
+# 口径: 次日开盘入场, ≤20 个交易日内 +5% 止盈 / -3% 止损, 胜率 = 实际盈亏>0
+/t-backtest --signal Accumulation --days 20 --target 5 --stop 3 --portfolio
 /t-backtest --signal Markup --signal Distribution   # 组合信号 (AND)
 
 # 缓存预热（10 分钟断点续跑，多次跑逐步覆盖 5 年）

@@ -1,17 +1,22 @@
 """
-blowout 历史回测: 对每个历史季报跑 3 rule OR,模拟当季发布后 30 天股价表现.
+blowout 历史回测: 对每个历史季报跑 3 rule OR, 模拟当季发布后的实际交易结果.
 
 2026-09-23 加: 验证 blowout rule 在历史的胜率/收益.
+2026-11-19 改 (用户拍板): 交易口径统一为「止盈 + 止损 双边」——
+  信号日 = 季报期后第一个交易日, 次日开盘入场, 持有 ≤N 个交易日内
+  盘中触及 +止盈% 止盈 / -止损% 止损 / 都没触及则到期收盘平仓;
+  胜率 = 实际盈亏 > 0 的比例。⛔ 不用「N 天后收盘价」当收益 (拿不到盘中路径)。
 
 用法:
     bash tools/with_venv.sh python -m tools.batch.backtest_blowout
-        # 默认: 2021Q2-2026Q2, 持有 30 天, 写入 docs/blowout-backtest.md
+        # 默认: 2021Q2-2026Q2, 持有 20 天, 止盈 5% / 止损 3%, 写入 docs/blowout-backtest.md
 
     ... --hold-days 60         # 改持有期
+    ... --target 8 --stop 5    # 改止盈止损
     ... --rev-yoy 25 --np-yoy 50   # 用旧阈值
     ... --start 2023Q1 --end 2025Q4  # 自定义区间
 """
-import sys, json
+import sys
 from pathlib import Path
 from datetime import datetime
 
@@ -19,7 +24,6 @@ sys.path.insert(0, '.')
 
 import duckdb
 import pandas as pd
-from tools.storage.store import DataStore
 
 
 def compute_blowout_mask(fin_q: pd.DataFrame,
@@ -55,7 +59,9 @@ def main():
     _5y_ago = _quarter_of((datetime.now().replace(year=datetime.now().year - 5)).strftime("%Y%m%d"))
     p.add_argument("--start", default=_5y_ago, help=f"起始季度 (默认 {_5y_ago}, 5 年前)")
     p.add_argument("--end",   default=_end_q,  help=f"结束季度 (默认 {_end_q}, 已落盘最新季)")
-    p.add_argument("--hold-days", type=int, default=30)
+    p.add_argument("--hold-days", type=int, default=20, help="最长持有交易日 (默认20)")
+    p.add_argument("--target", type=float, default=5.0, help="止盈%% (默认5%%)")
+    p.add_argument("--stop", type=float, default=3.0, help="止损%% (默认3%%)")
     p.add_argument("--rev-yoy", type=float, default=15.0)
     p.add_argument("--np-yoy", type=float, default=20.0)
     p.add_argument("--gm-tol", type=float, default=5.0)
@@ -73,7 +79,7 @@ def main():
     start_q = args.start
     end_q = args.end
 
-    print(f"=== blowout 历史回测 ({start_q} - {end_q}, 持有 {args.hold_days} 天) ===\n")
+    print(f"=== blowout 历史回测 ({start_q} - {end_q}, 持有 ≤{args.hold_days} 天, 止盈 {args.target}% / 止损 {args.stop}%) ===\n")
     print(f"阈值: rev≥{args.rev_yoy}% / np≥{args.np_yoy}% / jump≥{args.np_jump}pp / gm-tol={args.gm_tol}pp / np-surge>{args.np_surge_floor}%\n")
 
     # 一次加载所有 financials (in-memory LAG)
@@ -117,14 +123,12 @@ def main():
                                     args.gm_tol, args.np_jump, args.np_surge_floor)
         hits = fin_q[mask][['ts_code', 'netprofit_yoy']].copy()
         if hits.empty:
-            results.append({'quarter': q, 'n_hits': 0, 'hold_return': 0})
-            continue
+            continue    # 该季 0 命中 → 不进统计分母 (原实现塞 hold_return=0 会拉低均值)
 
-        # 用 SQL 计算每只命中票在 hold_days 后的收益 (一次性 JOIN)
+        # 取信号日 + 之后 N 个交易日的完整 OHLC (按路径模拟止盈/止损)
         hit_codes = hits['ts_code'].tolist()
         codes_str = ','.join(repr(c) for c in hit_codes)
         q_int = int(q)
-        # 计算信号日 (季报日之后的第一个交易日) + hold_days 后收盘价
         ret_df = con.execute(f"""
             WITH ranked AS (
                 SELECT
@@ -140,32 +144,64 @@ def main():
             future AS (
                 SELECT
                     a.ts_code,
+                    a.sig_date,
                     a.sig_close,
-                    b.trade_date AS end_date,
-                    b.close AS end_close,
+                    b.trade_date AS bar_date,
+                    b.open AS bar_open,
+                    b.high AS bar_high,
+                    b.low AS bar_low,
+                    b.close AS bar_close,
                     ROW_NUMBER() OVER (PARTITION BY a.ts_code ORDER BY b.trade_date) AS rn_fut
                 FROM ranked a
                 JOIN read_parquet('data/history/daily/*.parquet') b
                   ON b.ts_code = a.ts_code
                  AND b.trade_date > a.sig_date
             )
-            SELECT ts_code, sig_close, end_close
+            SELECT ts_code, sig_date, sig_close, bar_date, bar_open, bar_high, bar_low, bar_close
             FROM future
-            WHERE rn_fut = {args.hold_days}
+            WHERE rn_fut <= {args.hold_days}
         """).df()
-        # 合并 hits
+
+        from tools.analysis.trade_simulator import simulate_trade
+
         for _, r in hits.iterrows():
             code = r['ts_code']
             np_yoy = r['netprofit_yoy']
-            m = ret_df[ret_df['ts_code'] == code]
-            if m.empty:
+            bars = ret_df[ret_df['ts_code'] == code].sort_values('bar_date')
+            if bars.empty:
                 continue
-            sig_p = m.iloc[0]['sig_close']
-            end_p = m.iloc[0]['end_close']
-            ret = (end_p / sig_p - 1) * 100
+            # kline[0] = 信号日 (季报期后第一个交易日), 之后是持有窗口
+            kline = [{
+                "trade_date": str(bars.iloc[0]['sig_date']),
+                "open": float(bars.iloc[0]['sig_close']),
+                "high": float(bars.iloc[0]['sig_close']),
+                "low": float(bars.iloc[0]['sig_close']),
+                "close": float(bars.iloc[0]['sig_close']),
+            }]
+            for _, b in bars.iterrows():
+                kline.append({
+                    "trade_date": str(b['bar_date']),
+                    "open": float(b['bar_open']),
+                    "high": float(b['bar_high']),
+                    "low": float(b['bar_low']),
+                    "close": float(b['bar_close']),
+                })
+            trade = simulate_trade(kline, signal_index=0,
+                                   holding_days=args.hold_days,
+                                   take_profit_pct=args.target,
+                                   stop_loss_pct=args.stop)
+            if trade is None:
+                continue    # 剩余K线不足持有期 (尾部季报), 不计入分母
             results.append({'quarter': q, 'code': code,
-                            'sig_p': sig_p, 'end_p': end_p,
-                            'hold_return': ret, 'np_yoy': np_yoy})
+                            'entry_price': trade['entry_price'],
+                            'exit_price': trade['exit_price'],
+                            'hold_return': trade['return_pct'],
+                            'exit_reason': trade['exit_reason'],
+                            'exit_reason_label': trade['exit_reason_label'],
+                            'holding_days': trade['holding_days'],
+                            'max_gain_pct': trade['max_gain_pct'],
+                            'max_drawdown_pct': trade['max_drawdown_pct'],
+                            'np_yoy': np_yoy})
 
     # 4) 汇总
     df_res = pd.DataFrame(results)
@@ -181,18 +217,30 @@ def main():
         win_rate=('hold_return', lambda x: (x > 0).mean() * 100),
     ).reset_index()
 
-    # 全局
-    all_returns = df_res['hold_return'].dropna()
-    print(f"\n=== 全局汇总 ({len(all_returns)} 笔命中) ===")
-    print(f"持有 {args.hold_days} 天:")
-    print(f"  胜率 (return>0):       {(all_returns > 0).mean() * 100:.1f}%")
-    print(f"  平均收益:             {all_returns.mean():+.2f}%")
-    print(f"  中位收益:             {all_returns.median():+.2f}%")
-    print(f"  最大收益:             {all_returns.max():+.2f}%")
-    print(f"  最大亏损:             {all_returns.min():+.2f}%")
-    print(f"  收益 > 5%:            {(all_returns > 5).mean() * 100:.1f}%")
-    print(f"  收益 > 10%:           {(all_returns > 10).mean() * 100:.1f}%")
-    print(f"  亏损 < -10%:          {(all_returns < -10).mean() * 100:.1f}%\n")
+    # 全局 (口径统一出口: tools/analysis/trade_simulator.summarize_trades)
+    from tools.analysis.trade_simulator import summarize_trades
+    summary = summarize_trades([{
+        "return_pct": r["hold_return"],
+        "exit_reason": r["exit_reason"],
+        "holding_days": r["holding_days"],
+        "max_gain_pct": r["max_gain_pct"],
+        "max_drawdown_pct": r["max_drawdown_pct"],
+    } for r in df_res.to_dict("records")])
+
+    print(f"\n=== 全局汇总 ({summary['total']} 笔命中) ===")
+    print(f"持有 ≤{args.hold_days} 天 | 止盈 {args.target}% | 止损 {args.stop}%:")
+    print(f"  胜率 (实际盈亏>0):  {summary['win_rate']}%")
+    print(f"  离场构成:          止盈 {summary['take_profit_count']} 笔 ({summary['take_profit_rate']}%) | "
+          f"止损 {summary['stop_loss_count']} 笔 ({summary['stop_loss_rate']}%) | "
+          f"到期平仓 {summary['expired_count']} 笔 ({summary['expired_rate']}%)")
+    print(f"  平均收益:          {summary['avg_return']:+.2f}%")
+    print(f"  中位收益:          {summary['median_return']:+.2f}%")
+    print(f"  最大收益:          {summary['best_return']:+.2f}%")
+    print(f"  最大亏损:          {summary['worst_return']:+.2f}%")
+    print(f"  平均盈利/平均亏损: {summary['avg_win']:+.2f}% / {summary['avg_loss']:+.2f}%")
+    print(f"  平均持有:          {summary['avg_holding_days']} 天")
+    print(f"  平均最大浮盈:      {summary['avg_max_gain']:+.2f}%")
+    print(f"  平均最大浮亏:      {summary['avg_max_drawdown']:+.2f}%\n")
 
     print(f"=== 按季汇总 (top 10 + bottom 5 by avg_return) ===")
     by_q_sorted = by_q.sort_values('avg_return', ascending=False)
@@ -204,35 +252,39 @@ def main():
     md_lines = [f"# Blowout 历史回测 ({start_q} - {end_q})\n\n"]
     md_lines.append(f"> **0 网络**, 走 DataStore (financials + K线 parquet)\n")
     md_lines.append(f"> 阈值: rev≥{args.rev_yoy}% / np≥{args.np_yoy}% / jump≥{args.np_jump}pp / gm-tol={args.gm_tol}pp / np-surge>{args.np_surge_floor}%\n")
-    md_lines.append(f"> 持有期: **{args.hold_days} 天** (季报发布日 → +N 天收盘价)\n\n")
+    md_lines.append(f"> 交易口径: 信号日=季报期后首个交易日, 次日开盘入场, 持有 ≤**{args.hold_days} 个交易日**, "
+                    f"盘中触及 **+{args.target}% 止盈** / **-{args.stop}% 止损**, 都没触及则到期收盘平仓\n\n")
     md_lines.append("## 全局汇总\n\n")
     md_lines.append(f"| 指标 | 值 |\n|---|---|\n")
-    md_lines.append(f"| 总命中笔数 | {len(all_returns)} |\n")
-    md_lines.append(f"| 胜率 (return>0) | **{(all_returns > 0).mean() * 100:.1f}%** |\n")
-    md_lines.append(f"| 平均收益 | **{all_returns.mean():+.2f}%** |\n")
-    md_lines.append(f"| 中位收益 | {all_returns.median():+.2f}% |\n")
-    md_lines.append(f"| 最大收益 | {all_returns.max():+.2f}% |\n")
-    md_lines.append(f"| 最大亏损 | {all_returns.min():+.2f}% |\n")
-    md_lines.append(f"| 收益>5% 比例 | {(all_returns > 5).mean() * 100:.1f}% |\n")
-    md_lines.append(f"| 收益>10% 比例 | {(all_returns > 10).mean() * 100:.1f}% |\n")
-    md_lines.append(f"| 亏损<-10% 比例 | {(all_returns < -10).mean() * 100:.1f}% |\n\n")
+    md_lines.append(f"| 总命中笔数 | {summary['total']} |\n")
+    md_lines.append(f"| 胜率 (实际盈亏>0) | **{summary['win_rate']}%** |\n")
+    md_lines.append(f"| 止盈率 | {summary['take_profit_rate']}% ({summary['take_profit_count']}) |\n")
+    md_lines.append(f"| 止损率 | {summary['stop_loss_rate']}% ({summary['stop_loss_count']}) |\n")
+    md_lines.append(f"| 到期平仓率 | {summary['expired_rate']}% ({summary['expired_count']}) |\n")
+    md_lines.append(f"| 平均收益 | **{summary['avg_return']:+.2f}%** |\n")
+    md_lines.append(f"| 中位收益 | {summary['median_return']:+.2f}% |\n")
+    md_lines.append(f"| 最大收益 | {summary['best_return']:+.2f}% |\n")
+    md_lines.append(f"| 最大亏损 | {summary['worst_return']:+.2f}% |\n")
+    md_lines.append(f"| 平均持有 | {summary['avg_holding_days']} 天 |\n")
+    md_lines.append(f"| 平均最大浮盈 | {summary['avg_max_gain']:+.2f}% |\n")
+    md_lines.append(f"| 平均最大浮亏 | {summary['avg_max_drawdown']:+.2f}% |\n\n")
 
     md_lines.append("## 按季汇总 (按平均收益降序)\n\n")
     md_lines.append("| 季报 | 命中数 | 平均收益 % | 中位 % | 胜率 % |\n|---|---|---|---|---|\n")
     for _, r in by_q_sorted.iterrows():
         md_lines.append(f"| {r['quarter']} | {int(r['n_hits'])} | {r['avg_return']:+.2f} | {r['median_return']:+.2f} | {r['win_rate']:.1f} |\n")
 
-    md_lines.append("\n## Top 20 命中 (按 hold_return 降序)\n\n")
-    top20 = df_res.nlargest(20, 'hold_return')[['quarter', 'code', 'np_yoy', 'sig_p', 'end_p', 'hold_return']]
-    md_lines.append("| 季报 | 代码 | 净利 yoy % | 信号价 | 终价 | 收益 % |\n|---|---|---|---|---|---|\n")
+    md_lines.append("\n## Top 20 命中 (按收益降序)\n\n")
+    top20 = df_res.nlargest(20, 'hold_return')[['quarter', 'code', 'np_yoy', 'entry_price', 'exit_price', 'hold_return', 'exit_reason_label']]
+    md_lines.append("| 季报 | 代码 | 净利 yoy % | 买入价 | 卖出价 | 收益 % | 离场原因 |\n|---|---|---|---|---|---|---|\n")
     for _, r in top20.iterrows():
-        md_lines.append(f"| {r['quarter']} | {r['code']} | {r['np_yoy']:+.1f} | ¥{r['sig_p']:.2f} | ¥{r['end_p']:.2f} | **{r['hold_return']:+.2f}** |\n")
+        md_lines.append(f"| {r['quarter']} | {r['code']} | {r['np_yoy']:+.1f} | ¥{r['entry_price']:.2f} | ¥{r['exit_price']:.2f} | **{r['hold_return']:+.2f}** | {r['exit_reason_label']} |\n")
 
     md_lines.append("\n## Worst 10 命中\n\n")
-    bot10 = df_res.nsmallest(10, 'hold_return')[['quarter', 'code', 'np_yoy', 'sig_p', 'end_p', 'hold_return']]
-    md_lines.append("| 季报 | 代码 | 净利 yoy % | 信号价 | 终价 | 收益 % |\n|---|---|---|---|---|---|\n")
+    bot10 = df_res.nsmallest(10, 'hold_return')[['quarter', 'code', 'np_yoy', 'entry_price', 'exit_price', 'hold_return', 'exit_reason_label']]
+    md_lines.append("| 季报 | 代码 | 净利 yoy % | 买入价 | 卖出价 | 收益 % | 离场原因 |\n|---|---|---|---|---|---|---|\n")
     for _, r in bot10.iterrows():
-        md_lines.append(f"| {r['quarter']} | {r['code']} | {r['np_yoy']:+.1f} | ¥{r['sig_p']:.2f} | ¥{r['end_p']:.2f} | **{r['hold_return']:+.2f}** |\n")
+        md_lines.append(f"| {r['quarter']} | {r['code']} | {r['np_yoy']:+.1f} | ¥{r['entry_price']:.2f} | ¥{r['exit_price']:.2f} | **{r['hold_return']:+.2f}** | {r['exit_reason_label']} |\n")
 
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(''.join(md_lines), encoding='utf-8')

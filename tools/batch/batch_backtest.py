@@ -5,14 +5,22 @@ batch_backtest.py — 信号回测引擎 (SQLite 缓存版)
   1. 查 SQLite → 命中则直接读
   2. 缺失则 AnalysisEngine.analyze_history → 写 SQLite
 
+交易口径 (2026-11-19 用户拍板, 全项目回测统一, 见 tools/analysis/trade_simulator.py):
+  - 入场后 N 个交易日内, 盘中最高价触及 +止盈% → 止盈成交
+  - 入场后 N 个交易日内, 盘中最低价触及 -止损% → 止损成交
+  - 都未触及 → 第 N 个交易日收盘价平仓 (到期)
+  - 同日双触 → 保守按止损
+  - 胜率 = 实际盈亏 > 0 的比例
+  ⛔ 不用「未来 N 天最高涨幅」当收益 (先跌 20% 再涨 50% 拿不到 +50%)
+
 用法:
-  python tools/batch/batch_backtest.py --signal Accumulation --days 30 --threshold 10
-  python tools/batch/batch_backtest.py --signal Markup --signal Distribution --days 30
+  python tools/batch/batch_backtest.py --signal Accumulation --days 20 --target 5 --stop 3
+  python tools/batch/batch_backtest.py --signal Markup --signal Distribution --days 20
 
 可用信号 (2026-11-09): Accumulation / Markup / Distribution / Markdown (走 wy_stage 列)
 已下线: 子事件 (Spring/LPS/EVR/SOS/...) 与 boll: / bbw: 前缀 (缓存列已删, 传入即报错)
 """
-import argparse, datetime, json, os, sys, time
+import argparse, datetime, os, sys, time
 
 _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _root)
@@ -21,11 +29,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # ── 参数解析 ──────────────────────────────────────────────
-ap = argparse.ArgumentParser(description="信号回测引擎")
+ap = argparse.ArgumentParser(description="信号回测引擎 (止盈止损双边)")
 ap.add_argument("--signal", action="append", dest="signals", default=[],
                 help="信号 (可多次, AND). 例: --signal Spring --signal LPS")
-ap.add_argument("--days", type=int, default=30, help="持仓期 (默认30)")
-ap.add_argument("--threshold", type=float, default=10.0, help="涨幅阈值%% (默认10%%)")
+ap.add_argument("--days", type=int, default=20, help="最长持有交易日 (默认20)")
+ap.add_argument("--target", type=float, default=5.0, help="止盈%% (默认5%%)")
+ap.add_argument("--stop", type=float, default=3.0, help="止损%% (默认3%%)")
+ap.add_argument("--entry", choices=["next_open", "signal_close"], default="next_open",
+                help="入场口径: next_open=信号次日开盘 (默认) / signal_close=信号当日收盘")
 ap.add_argument("--lookback", type=int, default=5, help="回看年数 (默认5)")
 
 ap.add_argument("--codes", nargs="+", default=None)
@@ -105,7 +116,7 @@ else:
     wl = DataStore.load_watchlist()["stocks"]
     CODES = [s["code"] for s in wl if s.get("list_type") == "持仓"]
 
-print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持仓 {args.days}d | 阈值 {args.threshold}%")
+print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | 止损 {args.stop}% | 入场 {args.entry}")
 print(f"信号: {args.signals}")
 print(f"缓存: {'停用' if args.no_cache else '启用'}")
 
@@ -155,7 +166,7 @@ def backtest_one(code: str):
     t1 = time.time()
     ctx = ds.get_ctx(code)
     if not ctx.kline:
-        return code, [], time.time() - t1, False
+        return code, [], time.time() - t1, False, 0
 
     kline = ctx.kline
     cutoff = kline[-1]["trade_date"]
@@ -165,7 +176,6 @@ def backtest_one(code: str):
     kline = [k for k in kline if k["trade_date"] >= lookback_str]
 
     dates = [k["trade_date"].replace("-", "")[:8] for k in kline]
-    n = len(dates)
     date_to_idx = {d: i for i, d in enumerate(dates)}
 
     # ── 缓存优先（回测只读, 不写不重算）────────────────────
@@ -179,25 +189,35 @@ def backtest_one(code: str):
         # 缺失的日期不重算（回测是只读, 重算会触发 SQLite 写锁竞争）
         # 想要全量数据请先跑: tools.storage.sync --cache
 
-    # 匹配信号
-    hits = []
+    # 匹配信号 → 按路径模拟交易 (止盈 / 止损 / 到期)
+    from tools.analysis.trade_simulator import simulate_trade
+
+    trades = []
+    skipped = 0
     for d in dates:
         r = rows.get(d)
         if r is None:
             continue
-        if match_signal(r, args.signals):
-            idx = date_to_idx.get(d)
-            if idx is None or idx >= n - args.days - 1:
-                continue
-            buy_price = kline[idx]["close"]
-            future = kline[idx + 1: idx + 1 + args.days]
-            if not future:
-                continue
-            max_price = max(k["high"] for k in future)
-            ret = (max_price / buy_price - 1) * 100
-            hits.append({"date": d, "price": buy_price, "return": ret, "code": code})
+        if not match_signal(r, args.signals):
+            continue
+        idx = date_to_idx.get(d)
+        if idx is None:
+            continue
+        trade = simulate_trade(
+            kline, signal_index=idx,
+            holding_days=args.days,
+            take_profit_pct=args.target,
+            stop_loss_pct=args.stop,
+            entry_mode=args.entry,
+        )
+        if trade is None:
+            skipped += 1          # 剩余 K线不足持有期, 无法模拟 (尾部信号)
+            continue
+        trade["code"] = code
+        trade["signal_date"] = d
+        trades.append(trade)
 
-    return code, hits, time.time() - t1, from_cache
+    return code, trades, time.time() - t1, from_cache, skipped
 
 
 # ── 并发执行 ────────────────────────────────────────────────
@@ -205,6 +225,7 @@ print(f"并发 {args.workers} worker ...")
 results_all = []
 done = 0
 cached_count = 0
+skipped_total = 0
 t_run0 = time.time()
 last_print = t_run0
 report_every = max(1, len(CODES) // 10)  # 至少打 10 次进度
@@ -212,8 +233,9 @@ report_every = max(1, len(CODES) // 10)  # 至少打 10 次进度
 with ThreadPoolExecutor(max_workers=args.workers) as ex:
     futs = {ex.submit(backtest_one, code): code for code in CODES}
     for fut in as_completed(futs):
-        code, hits, elapsed, from_cache = fut.result()
-        results_all.extend(hits)
+        code, trades, elapsed, from_cache, skipped = fut.result()
+        results_all.extend(trades)
+        skipped_total += skipped
         done += 1
         if from_cache:
             cached_count += 1
@@ -224,33 +246,39 @@ with ThreadPoolExecutor(max_workers=args.workers) as ex:
             elapsed_total = now - t_run0
             rate = done / elapsed_total
             eta = (len(CODES) - done) / rate if rate > 0 else 0
-            print(f"  [{done}/{len(CODES)}] {tag} {code} +{len(hits)}命中 | {elapsed_total:.0f}s ETA={eta:.0f}s", flush=True)
+            print(f"  [{done}/{len(CODES)}] {tag} {code} +{len(trades)}笔 | {elapsed_total:.0f}s ETA={eta:.0f}s", flush=True)
             last_print = now
 
-# ── 统计 ────────────────────────────────────────────────────
-valid = [h for h in results_all if h["return"] is not None]
-returns = [h["return"] for h in valid]
-hits_pass = [h for h in valid if h["return"] >= args.threshold]
+# ── 统计 (胜率 = 实际盈亏 > 0) ──────────────────────────────
+from tools.analysis.trade_simulator import summarize_trades
+
+summary = summarize_trades(results_all)
 
 print(f"\n{'='*60}")
 print(f"信号: {args.signals}")
-print(f"回看 {args.lookback}y | 持仓 {args.days}d | 阈值 {args.threshold}%")
-print(f"逐日扫描 | 命中: {len(valid)} 次 | 缓存命中: {cached_count}/{len(CODES)} 只")
+print(f"回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | 止损 {args.stop}% | 入场 {args.entry}")
+print(f"逐日扫描 | 成交: {summary.get('total', 0)} 笔 | 缓存命中: {cached_count}/{len(CODES)} 只")
 print(f"缓存状态: {get_stats()}")
+if skipped_total:
+    print(f"⚠️ 跳过 {skipped_total} 个信号 (尾部剩余K线不足 {args.days} 个交易日, 无法模拟) —— 分母已剔除")
 
-if valid:
-    rate = len(hits_pass) / len(valid) * 100
-    win_rate = sum(1 for r in returns if r > 0) / len(returns) * 100
-    avg = sum(returns) / len(returns)
-    med = sorted(returns)[len(returns) // 2]
-    print(f"胜率: {win_rate:.0f}% ({sum(1 for r in returns if r > 0)}/{len(returns)} 盈利)")
-    print(f"达标率(>={args.threshold}%): {rate:.0f}% ({len(hits_pass)}/{len(valid)})")
-    print(f"均涨幅: {avg:+.1f}% | 中位: {med:+.1f}% | 最大: {max(returns):+.1f}% | 最小: {min(returns):+.1f}%")
+if results_all:
+    print(f"离场构成: 止盈 {summary['take_profit_count']} 笔 ({summary['take_profit_rate']}%) | "
+          f"止损 {summary['stop_loss_count']} 笔 ({summary['stop_loss_rate']}%) | "
+          f"到期平仓 {summary['expired_count']} 笔 ({summary['expired_rate']}%)")
+    print(f"胜率(实际盈亏>0): {summary['win_rate']}% ({summary['win_count']}/{summary['total']})")
+    print(f"均收益: {summary['avg_return']:+.2f}% | 中位: {summary['median_return']:+.2f}% | "
+          f"最大: {summary['best_return']:+.2f}% | 最小: {summary['worst_return']:+.2f}%")
+    print(f"平均盈利: {summary['avg_win']:+.2f}% | 平均亏损: {summary['avg_loss']:+.2f}%")
+    print(f"平均持有: {summary['avg_holding_days']} 天 | "
+          f"平均最大浮盈: {summary['avg_max_gain']:+.2f}% | 平均最大浮亏: {summary['avg_max_drawdown']:+.2f}%")
 
-    print(f"\n明细 ({len(valid)} 次):")
-    for h in sorted(valid, key=lambda x: x["date"]):
-        flag = "✅" if h["return"] >= args.threshold else "❌"
-        print(f"  {h['date']} {h['code']:8s} @{h['price']:7.2f} → {h['return']:+6.1f}% {flag}")
+    print(f"\n明细 ({len(results_all)} 笔):")
+    for t in sorted(results_all, key=lambda x: x["signal_date"]):
+        flag = "✅" if t["return_pct"] > 0 else "❌"
+        print(f"  {t['signal_date']} {t['code']:8s} @{t['entry_price']:7.2f} → "
+              f"{t['exit_date']} @{t['exit_price']:7.2f} {t['return_pct']:+6.2f}% "
+              f"{t['exit_reason_label']}({t['holding_days']}d) {flag}")
 
     if args.write_md:
         sig_str = "_".join(s.replace(" ", "_") for s in args.signals)
@@ -259,20 +287,29 @@ if valid:
         md.append(f"| 指标 | 值 |\n|---|---|\n")
         md.append(f"| 信号 | `{sig_label}` |\n")
         md.append(f"| 回看 | {args.lookback}年 |\n")
-        md.append(f"| 持仓期 | {args.days}天 |\n")
-        md.append(f"| 涨幅阈值 | {args.threshold}% |\n")
-        md.append(f"| 命中次数 | {len(valid)} |\n")
-        md.append(f"| 命中率 | {rate:.0f}% ({len(hits_pass)}/{len(valid)}) |\n")
-        md.append(f"| 均涨幅 | {avg:+.1f}% |\n")
-        md.append(f"| 中位涨幅 | {med:+.1f}% |\n")
-        md.append(f"| 最大涨幅 | {max(returns):+.1f}% |\n")
-        md.append(f"| 最大跌幅 | {min(returns):+.1f}% |\n")
+        md.append(f"| 最长持有 | {args.days}个交易日 |\n")
+        md.append(f"| 止盈 | {args.target}% (盘中最高价触及) |\n")
+        md.append(f"| 止损 | {args.stop}% (盘中最低价触及) |\n")
+        md.append(f"| 入场口径 | {args.entry} |\n")
+        md.append(f"| 成交笔数 | {summary['total']} |\n")
+        md.append(f"| 胜率 (实际盈亏>0) | **{summary['win_rate']}%** ({summary['win_count']}/{summary['total']}) |\n")
+        md.append(f"| 止盈率 | {summary['take_profit_rate']}% ({summary['take_profit_count']}) |\n")
+        md.append(f"| 止损率 | {summary['stop_loss_rate']}% ({summary['stop_loss_count']}) |\n")
+        md.append(f"| 到期平仓率 | {summary['expired_rate']}% ({summary['expired_count']}) |\n")
+        md.append(f"| 均收益 | {summary['avg_return']:+.2f}% |\n")
+        md.append(f"| 中位收益 | {summary['median_return']:+.2f}% |\n")
+        md.append(f"| 最好一笔 | {summary['best_return']:+.2f}% |\n")
+        md.append(f"| 最差一笔 | {summary['worst_return']:+.2f}% |\n")
+        md.append(f"| 平均持有 | {summary['avg_holding_days']} 天 |\n")
+        md.append(f"| 平均最大浮盈 | {summary['avg_max_gain']:+.2f}% |\n")
+        md.append(f"| 平均最大浮亏 | {summary['avg_max_drawdown']:+.2f}% |\n")
         md.append(f"| 缓存命中 | {cached_count}/{len(CODES)} |\n\n")
-        md.append(f"| 日期 | 代码 | 买入价 | {args.days}日最大涨幅 | 结果 |\n")
-        md.append(f"|---|---|---|---|---|\n")
-        for h in sorted(valid, key=lambda x: x["date"]):
-            flag = "✅" if h["return"] >= args.threshold else "❌"
-            md.append(f"| {h['date']} | {h['code']} | ¥{h['price']:.2f} | {h['return']:+.1f}% | {flag} |\n")
+        md.append(f"| 信号日 | 代码 | 买入价 | 离场日 | 离场价 | 离场原因 | 收益 | 持有 |\n")
+        md.append(f"|---|---|---|---|---|---|---|---|\n")
+        for t in sorted(results_all, key=lambda x: x["signal_date"]):
+            md.append(f"| {t['signal_date']} | {t['code']} | ¥{t['entry_price']:.2f} | "
+                      f"{t['exit_date']} | ¥{t['exit_price']:.2f} | {t['exit_reason_label']} | "
+                      f"{t['return_pct']:+.2f}% | {t['holding_days']}d |\n")
         out = Path(f"docs/backtest-{sig_str}.md")
         out.write_text("".join(md), encoding="utf-8")
         print(f"\n📄 {out}")
