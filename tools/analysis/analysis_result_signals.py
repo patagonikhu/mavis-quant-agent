@@ -426,6 +426,32 @@ def diff_rows(prev: dict, curr: dict) -> dict:
 _WY_TOP   = {"DistributionStart", "UTAD", "EVR", "LPSY", "BC", "UT"}
 _WY_BOT   = {"Spring", "LPS", "SOS", "SC", "AR", "Compression"}
 
+TRANSITION_LOOSE = "loose"
+TRANSITION_STRICT = "strict"
+
+
+def is_markup_transition(prev_stage: str | None, cur_stage: str | None,
+                         mode: str = TRANSITION_LOOSE) -> bool:
+    """A→M 转变日判定 (纯函数, 回测和信号层共用)
+
+    loose : 前一交易日 stage ≠ 'Markup' 且当日 = 'Markup'
+            (含从 '?' (判定不出) / 'Accumulation' / 'Distribution' 转进 Markup)
+    strict: 前一交易日 stage = 'Accumulation' 且当日 = 'Markup'
+
+    ⚠️ prev_stage 为 None = 前一根没缓存 → **判定不了** → 不算转变
+       (宁可少算, 不猜 —— 猜错会把「其实不是转变」的票算进来)
+
+    2026-11-19 加: /t-backtest 要测「A→M 转变日次日开盘入场」, 原来引擎只会判
+    「当前 stage = X」(持续买入) → 两种口径差一个量级, 必须能分别回测。
+    """
+    if cur_stage != "Markup":
+        return False
+    if prev_stage is None:
+        return False
+    if mode == TRANSITION_STRICT:
+        return prev_stage == "Accumulation"
+    return prev_stage != "Markup"
+
 
 def extract_signals(changes: dict) -> list[tuple[str, str, str]]:
     """diff_rows 输出 → [(signal_type, detail, direction), ...]

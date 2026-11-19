@@ -19,10 +19,18 @@ batch_backtest.py — 信号回测引擎 (SQLite 缓存版)
   - --industry-leader-rank 0: 不过滤 (全池都测)
   ⚠️ 排名用当前 120 交易日窗口 → 过滤历史 = 未来函数偏差 (略偏乐观)
 
+信号口径:
+  - --signal Markup: 当前 stage = Markup 的**每一天**都算一次交易 (持续买入)
+  - --transition loose|strict: **A→M 转变日**才建仓
+      loose : 前一交易日 stage ≠ Markup 且当日 = Markup
+      strict: 前一交易日 = Accumulation 且当日 = Markup
+    (--transition 与 --signal 互斥; --first-transition-only 每票只取第一次转变)
+
 用法:
   python tools/batch/batch_backtest.py --signal Accumulation --days 20 --target 5 --stop 3
   python tools/batch/batch_backtest.py --signal Markup --signal Distribution --days 20
   python tools/batch/batch_backtest.py --signal Accumulation --all --industry-leader-pctile 10
+  python tools/batch/batch_backtest.py --transition loose --all --days 20 --target 5 --stop 3
 
 可用信号 (2026-11-09): Accumulation / Markup / Distribution / Markdown (走 wy_stage 列)
 已下线: 子事件 (Spring/LPS/EVR/SOS/...) 与 boll: / bbw: 前缀 (缓存列已删, 传入即报错)
@@ -39,6 +47,12 @@ from pathlib import Path
 ap = argparse.ArgumentParser(description="信号回测引擎 (止盈止损双边)")
 ap.add_argument("--signal", action="append", dest="signals", default=[],
                 help="信号 (可多次, AND). 例: --signal Spring --signal LPS")
+ap.add_argument("--transition", choices=["loose", "strict"], default=None,
+                help="A→M **转变日**信号 (与 --signal 互斥): "
+                     "loose=前一日 stage≠Markup 且当日=Markup; "
+                     "strict=前一日=Accumulation 且当日=Markup")
+ap.add_argument("--first-transition-only", action="store_true",
+                help="每只票只取**第一次** A→M 转变 (其余转变不回测)")
 ap.add_argument("--days", type=int, default=20, help="最长持有交易日 (默认20)")
 ap.add_argument("--target", type=float, default=5.0, help="止盈%% (默认5%%)")
 ap.add_argument("--stop", type=float, default=3.0, help="止损%% (默认3%%)")
@@ -60,8 +74,11 @@ ap.add_argument("--workers", type=int, default=4, help="并发数 (默认4)")
 ap.add_argument("--no-cache", action="store_true", help="跳过缓存，强制重算")
 args = ap.parse_args()
 
-if not args.signals:
-    print("❌ 需指定 --signal"); sys.exit(1)
+if not args.signals and not args.transition:
+    print("❌ 需指定 --signal (当前 stage) 或 --transition (A→M 转变日)"); sys.exit(1)
+if args.signals and args.transition:
+    print("❌ --signal 与 --transition 互斥 (前者判「当前 stage」, 后者判「stage 转变」)")
+    sys.exit(1)
 
 # ── 可用信号 ──────────────────────────────────────────────
 # 唯一还能用的: 阶段信号 (走 wy_stage 列, 2026-11-09 保留)
@@ -190,7 +207,12 @@ else:
     print(f"龙头过滤: 关闭 (全池 {len(CODES)} 只)")
 
 print(f"[{len(CODES)} 只] 回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | 止损 {args.stop}% | 入场 {args.entry}")
-print(f"信号: {args.signals}")
+if args.transition:
+    _sig_desc = (f"A→M 转变日 ({args.transition}"
+                 f"{', 每票只取第一次' if args.first_transition_only else ''})")
+else:
+    _sig_desc = str(args.signals)
+print(f"信号: {_sig_desc}")
 print(f"缓存: {'停用' if args.no_cache else '启用'}")
 
 # ── AnalysisResult → dict 标准化 ───────────────────────────
@@ -264,18 +286,30 @@ def backtest_one(code: str):
 
     # 匹配信号 → 按路径模拟交易 (止盈 / 止损 / 到期)
     from tools.analysis.trade_simulator import simulate_trade
+    from tools.analysis.analysis_result_signals import is_markup_transition
+
+    def _is_transition_day(idx: int, mode: str) -> bool:
+        """A→M 转变日判定 (需前一根 K 线的 stage; 前一根没缓存 → 判定不了 → 不算)"""
+        cur = rows.get(dates[idx])
+        if cur is None:
+            return False
+        prev = rows.get(dates[idx - 1]) if idx > 0 else None
+        prev_stage = prev.get("wy_stage") if prev is not None else None
+        return is_markup_transition(prev_stage, cur.get("wy_stage"), mode)
 
     trades = []
     skipped = 0
     for d in dates:
-        r = rows.get(d)
-        if r is None:
-            continue
-        if not match_signal(r, args.signals):
-            continue
         idx = date_to_idx.get(d)
         if idx is None:
             continue
+        if args.transition:
+            if not _is_transition_day(idx, args.transition):
+                continue
+        else:
+            r = rows.get(d)
+            if r is None or not match_signal(r, args.signals):
+                continue
         trade = simulate_trade(
             kline, signal_index=idx,
             holding_days=args.days,
@@ -289,6 +323,8 @@ def backtest_one(code: str):
         trade["code"] = code
         trade["signal_date"] = d
         trades.append(trade)
+        if args.transition and args.first_transition_only:
+            break                # 每票只取第一次 A→M 转变
 
     return code, trades, time.time() - t1, from_cache, skipped
 
@@ -328,7 +364,7 @@ from tools.analysis.trade_simulator import summarize_trades
 summary = summarize_trades(results_all)
 
 print(f"\n{'='*60}")
-print(f"信号: {args.signals}")
+print(f"信号: {_sig_desc}")
 print(f"回看 {args.lookback}y | 持有 ≤{args.days}d | 止盈 {args.target}% | 止损 {args.stop}% | 入场 {args.entry}")
 print(f"逐日扫描 | 成交: {summary.get('total', 0)} 笔 | 缓存命中: {cached_count}/{len(CODES)} 只")
 print(f"缓存状态: {get_stats()}")

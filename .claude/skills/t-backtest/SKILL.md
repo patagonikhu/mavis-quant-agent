@@ -49,6 +49,23 @@ allowed-tools:
   (当年龙头但现在衰落的票被剔, 当年杂毛但现在龙头的票被留) → 结果**略偏乐观**
 - ⚠️ 判定不了行业地位 (不在 SW2021 成分表 / 窗口末日没市值) → **剔除**, 不进分母
 
+## 🚨 信号口径: 「当前 stage」vs「A→M 转变日」
+
+两种信号**差一个量级**, 别混:
+
+| 口径 | 参数 | 建仓时机 | 含义 |
+|---|---|---|---|
+| 持续买入 | `--signal Markup` | 当前 stage = Markup 的**每一天** | 「在拉升期一直拿着」→ 同一段行情反复建仓 |
+| **转变日** | `--transition loose\|strict` | **stage 转入 Markup 那天** | 「突破那一刻进」→ 每段行情只建一次仓 |
+
+- `--transition loose`: 前一交易日 stage ≠ `Markup` 且当日 = `Markup` (含从 `?` 转进)
+- `--transition strict`: 前一交易日 = `Accumulation` 且当日 = `Markup`
+- 前一交易日没缓存 → **判定不了 → 不算** (宁可少算, 不猜)
+- `--first-transition-only`: 每只票只取**第一次** A→M 转变
+- `--signal` 与 `--transition` **互斥** (同时传报错)
+
+判定实现: `tools/analysis/analysis_result_signals.py::is_markup_transition` (纯函数)
+
 ## 用法
 
 ```bash
@@ -57,6 +74,10 @@ allowed-tools:
 
 # 组合 (AND)
 ... --signal Markup --signal Distribution
+
+# A→M 转变日入场 (次日开盘)
+... --transition loose --all --days 20 --target 5 --stop 3
+... --transition strict --first-transition-only --all
 
 # 关键参数
 ... --days 20 --target 5 --stop 3  # 持有 20 天, 止盈 +5%, 止损 -3%
