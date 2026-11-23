@@ -99,19 +99,35 @@ def _ma50_reached_ma200(ma50, ma200, tolerance=MA50_MA200_TOLERANCE) -> bool:
 
 ### MA50/MA200 容差调参: 命中数对容差**非单调** (2026-11-03, 最终 0.90, commit aebcb00)
 Type: rule
-> **摘要:** 命中数对容差**非单调**, 调参必须实测扫描取值, 不能靠直觉 (最终 0.90, aebcb00)
+> **摘要:** 命中数对容差**非单调**, 调参必须实测扫描取值, 不能靠直觉 (2026-11-23 最终 0.85)
 
-**最终值: `helpers.MA50_MA200_TOLERANCE = 0.90`** (0.80 → 0.90, 提交 aebcb00;
-0.95→0.80 见 commit 8c9ae5e)。6 处调用点全部跟随。
+**最终值: `helpers.MA50_MA200_TOLERANCE = 0.85`** (2026-11-23 用户拍板; 0.95 → 0.90 见 commit aebcb00;
+0.90 → 0.85 见本条)。6 处调用点全部跟随。
 
-**完整调参轨迹 (443 只生产候选池实测)**:
+**完整调参轨迹 (443 只生产候选池实测, 2026-11-03)**:
 | 容差 | A→M 命中 | M 总根数 |
 |---|---|---|
 | 0.95 | 4 (美的/九强/恒锋/九华) | 2289 |
-| **0.90** | **3 (美的/恒锋/九华)** ← 当前 | 2606 |
+| 0.90 | 3 (美的/恒锋/九华) | 2606 |
 | 0.85 | 2 (美的/恒锋) | 2929 |
 | 0.80 | 3 (美的/恒锋/中国电研) | 3068 |
 | 0.75 | 5 (多出西麦食品 净利yoy+81.9%, 也放回巴比食品 净利yoy+2.28%) | 3107 |
+
+**2026-11-23 定案 0.85 的实测 (3406 只候选池, 数据 20261123, 全市场扫描)**:
+| 容差 | A→M 命中 | strict / loose |
+|---|---|---|
+| 0.90 | 10 | 4 / 6 |
+| **0.85** | **9** | **4 / 5** |
+
+差异集: **净掉 002642 荣联科技 1 只, 无新增**, 其余 9 只 (000729 燕京啤酒 / 002749 国光股份 /
+301575 艾芬达 / 301618 长联科技 / 600885 宏发股份 / 601689 拓普集团 / 603004 鼎龙科技 /
+603317 天味食品 / 688475 萤石网络) 命中集与阶段判定不变。
+
+**⚠️ 荣联科技掉出的根因 (再次验证 m_ratio 效应, 不是 bug)**:
+该票 MA50/MA250 = 0.8946 —— **tol=0.90 时 MA50 够不到 MA250 (阈值 6.98 > MA50 6.93),
+tol=0.85 时够得到 (阈值 6.59)**。即 0.85 放宽让它**更早进 M**, 但 40 根窗口内 M 占比
+撑破 V13 的 10% 上限 → 被当「反复 M」踢掉。**放宽反而掉票**, 跟 300406 九强生物
+(tol=0.95 命中 / tol=0.90 被踢) 是同一个机制。
 
 **⚠️ 两列方向相反 (核心洞察, 别混)**:
 - **M 总根数随容差放宽单调增** (2289 → 3107) —— 放宽容差确实让更多 K 线被判 Markup
@@ -312,8 +328,8 @@ fallback1 不是"WTA结构路径的替身"。实测两条路径**几乎不重叠
 WTA 4 判据在持仓里**全 ❌** (MA50/MA200 78.7%~103.9% 都没稳定站上年线)。
 
 **apply when:** 讨论 Markup 判定准确度 / fallback1 vs fallback2 取舍 / 结构路径是否值得接。
-评估脚本: `tools/batch/_eval_markup_accuracy.py` (全池) + `_eval_holdings_markup.py` (持仓)
-+ `_eval_infer_stage.py` (结构路径对照)。结果存档 `docs/eval/markup-accuracy-20261103.txt`。
+评估脚本已于 2026-11-23 删除 (一次性调参脚本, 结论已沉淀在本条) —— 需要复现时按本条方法重写。
+结果存档 `docs/eval/markup-accuracy-20261103.txt`。
 **注意**: 曾把 `closes[-1+n]` 当成"未来 n 日" (实际是过去), 标签方向写反过 —— 用前 n 日涨幅当标签时
 必须用 `closes[-1-n]`。
 
@@ -349,7 +365,7 @@ Type: fact
 → 3 只走②弱信号, 1 只走③加分线。**全部 WTA 4 判据 ❌, 全部金叉 ❌**。
 
 **apply when:** 讨论 Markup 判定 / 主路径有效性 / fallback 占比时。
-评估脚本 `tools/batch/_eval_markup_share.py`。
+评估脚本已于 2026-11-23 删除 (结论已沉淀在本条)。
 
 ### fallback1 的 trend_30 门槛: 实测数据 + 已定案为 -5 (2026-11-03 实测 / 2026-11-05 定案, commit d56c772)
 Type: fact
@@ -361,7 +377,7 @@ Type: fact
 
 **⚠️ 之前记的 "12 只里 11 只近月在跌" 是错的** —— 生产候选池实测是 **63 只走 fb1, 其中 19 只 (30%) trend_30 < 0**。
 
-**门槛定义**: `stage_factor.py:385` 的 fallback1 第 4 条件。
+**门槛定义**: `stage_factor.py::_resolve_stage` 的 fallback1 第 4 条件 (`trend_30 > FB1_TREND30_MIN`)。
 `trend_30` = `(closes[i]/closes[i-31]-1)*100` (**31 根**, 不是 30) → 语义 "近 31 根最多跌 10%"。
 **来源**: 2026-08-03 v5.10.66 commit, 原文 "fallback Markup 也加 trend_30>-10 ... 防止大跌后死猫反弹",
 只验了 3 只票 (300308/300274/002371) → **-10 是拍脑袋的**, 从未量化过放行集合。
@@ -418,7 +434,7 @@ Type: bug
 → fallback 命中后返回的 scores 里 Markup=1, 但那是 **fallback 设的**。
 → 复刻因此把 fallback 票误判成 "走主路径"。
 **输出里没有"判定当时"的信息, 只有插桩能给。**
-脚本 `tools/batch/_verify_fb_channel_ast.py` (含硬断言: 插桩不生效就 SystemExit)。
+脚本已于 2026-11-23 删除 (一次性 AST 插桩验证脚本, 方法记录在本条) —— 需要复现时按本条方法重写。
 → 顺带: 之前两次用"复刻 + 交叉验证 432/432"抓不到这类 bug, 因为复刻的**输入**就错了。
 
 **渲染器标签确实不可信 (这条成立)**:
@@ -478,7 +494,7 @@ hit / lookback / pairs / above_days / angle / ma50 / ma200 / ma50_5d_ago / ma50_
 
 **apply when:** 任何"报告里要展示某判据是否满足"的需求 → 先在 detector 里加字段,
 再让渲染器读。不要在渲染器里写 `if a > b and c < d`。
-等价的重构验证脚本: `tools/batch/_check_markup_entry_refactor` (逐根 176494 次对照)。
+重构验证脚本已于 2026-11-23 删除 (逐根 176494 次对照的方法记录在本条)。
 
 ### 周期口径真源: 威科夫日线/周线 (2026-11-05 修 BUG 固化)
 Type: pattern
@@ -500,8 +516,8 @@ Type: pattern
 `analysis_result_signals.py` 是对的样板 (用 `p3 = wy_raw.get("3period")`)。
 
 **apply when:** 碰报告里任何 "周线" 段的威科夫/阶段/强度取值时。
-**回归防线**: `bash tools/with_venv.sh python -m tools.batch._verify_weekly_period`
-(报告 md ↔ 生产值双向对账, 日/周各查 stage + 判定强度)。
+(原回归防线脚本 `_verify_weekly_period` 已于 2026-11-23 删除 —— 改周线口径后,
+自己写个临时脚本做「报告 md ↔ 生产值」双向对账: 日线/周线各查 stage + 判定强度。)
 
 ### ⚠️ 陷阱: WyckoffStrategy.analyze() 是死代码, 口径跟生产不同
 Type: bug
@@ -561,7 +577,7 @@ Type: fact
 **问题:** fallback2 入口是 `channel=='none' AND slope_60 > 5 AND trend_30 > 5 AND 有活跃子事件`。
 `slope_60 > 5` 意味着「近 61 根净涨超 5%」, 看起来偏严 —— 放宽到 3 能不能多捞出真机会?
 
-**回测方法** (`tools/batch/_eval_fb2_slope.py`, 一次性 judge 遍历同时算两套门槛):
+**回测方法** (一次性 judge 遍历同时算两套门槛; 脚本已于 2026-11-23 删除, 方法记录在本条):
 - 全市场 5818 只 × 5 年 K 线 (1 次 SQL 载入 642 万行, 1.3s)
 - 每只票 1 次 `build_kline_features` + 1 次 `scan_sub_events` 全段扫 → 每根 bar 调 `wyckoff_judge` (O(1))
 - 滑窗复现 V13 (当前 Markup + 40 根内 M 占比 <10% + 单日涨跌 ≤20%)
@@ -594,7 +610,7 @@ Type: fact
 调参结论**必须**全市场跑, 别拿小样本下结论 (同 lesson 04 第 15 条「逐只 diff 不能只看跑通了」同源)。
 
 apply when: 有人 (包括 LLM 自己) 提议放宽 `slope_60` 门槛 / 调 fallback2 参数时 —— 引用本条结论,
-不要重跑回测; 真要重跑: `bash tools/with_venv.sh python -m tools.batch._eval_fb2_slope` (~4 分钟)。
+**不要重跑回测**; 真要重跑, 按本条「回测方法」段落重建脚本 (~4 分钟)。
 
 ---
 
@@ -606,9 +622,9 @@ apply when: 有人 (包括 LLM 自己) 提议放宽 `slope_60` 门槛 / 调 fall
 
 | 环节 | 状态 |
 |---|---|
-| **判定** (谁算「够到」) | ✅ 已共用 `helpers._ma50_reached_ma200` —— stage_factor / markup_entry / report_renderer / 大部分 `_eval_*` 都走它 |
+| **判定** (谁算「够到」) | ✅ 已共用 `helpers._ma50_reached_ma200` —— stage_factor / markup_entry / report_renderer 都走它 |
 | **阈值计算** (门槛是多少) | ❌ 两处各算一遍: `markup_entry.py` (`ma_long × 容差`) + `report_renderer.py` (`ma200 × 容差`) → 改容差时报告显示的门槛可能跟代码用的不是同一个 |
-| **eval 脚本** | ❌ `_eval_addline_only.py` 写死 `ma50 >= ma250 * 0.9`; `_eval_improvements.py` 有个没人用的 `TOL = 0.90` (死常量) |
+| **eval 脚本** | ✅ 已收敛 (一次性 eval 脚本 2026-11-23 全部删除, 只剩生产 + 常驻 verify) |
 | **「MA 胶着 ≤ 8%」** | ❌ 8 硬编码在 `stage_factor.py` 判定里 + 报告文字里各一份 |
 | **default 参数** | ⚠️ `tolerance: float = MA50_MA200_TOLERANCE` 是 **def 时绑定** → 运行时改常量不生效 |
 
@@ -669,3 +685,62 @@ apply when: 有人 (包括 LLM 自己) 提议放宽 `slope_60` 门槛 / 调 fall
 —— 容差放宽 → 金叉**提前** → 最近 10 根窗口内没有新的金叉 → 事件不触发。
 
 **apply when:** 调 `MA50_MA200_TOLERANCE` / `FB1_TREND30_MIN` / `MARKUP_ANGLE_MIN` 这类阈值时。
+
+---
+
+### stage_factor 重构: 540 行巨型函数拆成 6 块 + 行为等价验证方法 (2026-11-23)
+
+**背景**: 用户判断 `tools/factors/wyckoff/stage_factor.py` "复用性太差"。
+根因: `wyckoff_judge` 是 **540 行巨型函数** (L114-653), 把「取基础数据 → 三阶段各自的门
+→ 打分 → 选 stage → 拼输出」全揉在一起 → 任何一段逻辑都没法单独复用 / 单测。
+
+**重构后结构** (阈值与判定口径**一字未改**):
+| 部件 | 职责 |
+|---|---|
+| `_extract_base()` | 一次算完的共享基础量 → `WyckoffBase` (32 字段 dataclass) |
+| `_eval_accumulation()` | 累积门 + 打分 + detail → `AccumVerdict` |
+| `_eval_markup()` | 主升浪三层门 + 打分 + detail → `MarkupVerdict` |
+| `_eval_distribution()` | 派发门 + 打分 + detail → `DistributionVerdict` |
+| `_resolve_stage()` | 取 max + fallback 链 → (stage, channel, scores) |
+| `_build_output()` | 渲染器数据契约拼装 |
+
+`wyckoff_judge` 现在只是**薄编排层**。
+
+**顺带消除的重复计算** (行为不变, 只是不再算两遍):
+- ① Markup 三层门: 原来 L340/346/348 的**打分条件** 与 L442/446/449 的
+  `gate_strict/weak/extra` 是**同一组表达式写了两遍** → 现在门先算, 打分读门的结果。
+- ② Distribution 的 `any(e in sub_events for e in (...))` 原来算 3 次 → 算 1 次。
+- ③ fallback1 的 `dev_ma200 > -15` 与 is_uptrend 的门槛是**同一个阈值**
+  → 统一走 `helpers.UPTREND_DEV_MA200_MIN`。
+
+**行为等价怎么证明** (可复用方法, 别再靠"看着没变"):
+```bash
+# 改前 / 改后各跑一次快照
+bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --out /tmp/base_before.json
+bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --out /tmp/base_after.json
+bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --compare /tmp/base_before.json /tmp/base_after.json
+```
+实测 (199 只跨市场采样 × 全历史 = 425,666 条判定):
+- ✅ **判定摘要 (`judgment_sha256`) 全一致** —— 387 个票×周期零差异
+- 唯一差异: `factor_values` 的两个量能键改名 (见下)
+- 报告层: 3 只详报逐字节 diff → 6 处差异**全是**那一行的标签文本, 数值完全相同
+
+**⚠️ 陷阱 1: 命名规范 lint 扫的是 git diff 的「新增行」**
+`tools/verify.py::l2_naming` 只对 **git diff 新增/修改的行** fail (历史遗留只 warn)。
+→ **全文件重写 = 整文件都算「新增行」** → 原本挂着的历史违规全部变成「新增违规」必须处理。
+本次因此把 `factor_values` 的两个量能键从「下划线+数字」改成 `vol5` / `vol60`
+(生产侧 1 处 + 渲染器消费侧 1 处 + 报告展示文本)。
+⚠️ **连注释里写旧键名都会被拦** —— 注释里也不能出现「小写+下划线+数字」。
+
+**⚠️ 陷阱 2: `stage_factor.detect_markup_entry` 不能跟 `detectors/markup_entry.py` 合并**
+两者 4 条判据**看着一样, 口径不同**:
+- guard: 前者要求 i ≥ 205, 后者要求 i ≥ 210 (lookback + ma_long)
+- `above_days`: 前者算最近 5 根**含当前根** (i-4..i), 后者**不含当前根** (i-5..i-1)
+前者的产物只喂 `markup_detail.wta_*` (报告不展示, 仅供人工排查), 不参与 stage/channel/scores 判定。
+→ 合并不会改判定结果, 但会改 `wta_*` 字段值。保持两份独立, 别让后人误合并。
+
+**回归防线**: `tests/unit/test_stage_factor_gates.py` (20 条) —— 覆盖
+三种 MA200 口径不混用 / is_uptrend 走共享常量 / 三层门独立计算 /
+弱信号 elif 链只记第一条 / channel "+" 拼接 / fallback 写回 scores / 平局取 Accumulation。
+
+**apply when:** 改 stage_factor.py、调威科夫阈值、改渲染器的威科夫段 —— 先跑快照对比再下结论。

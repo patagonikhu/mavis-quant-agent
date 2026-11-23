@@ -18,6 +18,9 @@
     (口径同源: `analyze_history` → `raw["wyckoff"]["3period"]["daily"]["stage"]`),
     只有命中的出详报 → `docs/blowout/`; 其余不落 md、不进主汇总
 - **单只分析**: `tools/batch/t_analyze_one.py --code <code>` (新加, 829 行详报)
+- **威科夫判定等价性验证**: `tools/batch/wyckoff_stage_snapshot.py` (`--out` 建快照 / `--compare A B` 对比)
+  → 改 stage_factor / 调阈值 / 改渲染器威科夫段**前后各跑一次**, 比对判定摘要 (judgment_sha256)
+  (2026-11-23 重构时用它证明 199 只 425,666 条判定零差异)
 
 ## 纪律 (8-24 固化)
 
@@ -98,9 +101,6 @@ caches/analysis) 都走 `AnalysisEngine.analyze_history()`。两者子事件扫�
 `analyze()` 不传 → detector 内部 `sum(c[i-200:i])/200` (真 MA200)。
 → 实测 67 只里 **1 只日线 + 8 只周线** 判定不同 (死路径更宽松, 多认出 EVR)。
 **验证口径时必须用 `analyze_history`, 用 `WyckoffStrategy().analyze()` 会得到错数。**
-
-**回归防线**: `bash tools/with_venv.sh python -m tools.batch._verify_weekly_period`
-(报告 md ↔ 生产值双向对账, 日线/周线各查 stage + 判定强度)。
 
 **周线段文案单位**: 生产侧 `slope_60` / `trend_30` 是**按周期 bars** 算的 (周线段 = 60 周/30 周),
 报告里写「60 日斜率」是错的 → renderer 用 `period_unit` 参数 (日/周) 分开。

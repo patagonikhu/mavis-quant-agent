@@ -51,6 +51,7 @@ ROOT = Path(__file__).resolve().parent.parent
 #   清单只登记**常驻**脚本 —— 删文件必须同步删这里, 否则 verify 直接红。
 #   ⚠️ 新增常驻脚本时记得登记到这里 (否则集体 ImportError 防御失效)。
 IMPORT_CHECK_MODULES = [
+    "tools.batch.wyckoff_stage_snapshot",
 ]
 
 # 命名规范 5 项 grep (handbook/naming-convention.md)

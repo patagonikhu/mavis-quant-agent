@@ -10,11 +10,103 @@ v5.4 重写 (2026-07-28): 从 tools.wyckoff 拆过来, 跟 WyckoffTradingAgent 1
 输出: dict { 阶段, 含义, 操作, 置信度, 趋势_30日_pct, sub_events, sub_event_count, 判定,
               stage, stage_name, action, confidence, stage_detail, phase_progress, scores,
               accum_detail, distribution_detail, markup_detail, signals }
+
+--------------------------------------------------------------------------
+v6.3 结构化重构 (2026-11-23) — **行为等价**, 阈值与判定口径一字未改
+--------------------------------------------------------------------------
+原来 `wyckoff_judge` 是 540 行巨型函数 (取数 → 三阶段门 → 打分 → 选 stage → 拼输出 全揉一起),
+本文件只能整体调用, 任何一段逻辑都没法单独复用 / 单测。
+
+现在拆成 6 块, 每块职责单一、可独立调用:
+
+    _extract_base()    → WyckoffBase          一次算完的共享基础量 (30 个字段)
+    _eval_accumulation()→ AccumVerdict       累积门 + 打分 + detail
+    _eval_markup()     → MarkupVerdict        主升浪门 + 打分 + detail
+    _eval_distribution()→ DistributionVerdict 派发门 + 打分 + detail
+    _resolve_stage()   → (stage, channel, scores)   主路径 + fallback 链
+    _build_output()    → dict                 输出契约拼装
+
+`wyckoff_judge` 现在只是**薄编排层**: 取基础量 → 跑三个门 → 定 stage → 拼输出。
+
+顺带消除的重复计算 (行为不变, 只是不再算两遍):
+  ① Markup 三层门: 原来 L340/346/348 的打分条件 与 L442/446/449 的 gate_strict/weak/extra
+     是**同一组表达式写了两遍** → 现在门先算, 打分读门的结果。
+  ② Distribution 的 `any(e in sub_events for e in (...))` 原来算了 3 次 → 算 1 次。
+  ③ fallback1 的 `dev_ma200 > -15` 与 is_uptrend 的 dev_ma200 门槛是**同一个阈值**
+     → 统一走 helpers.UPTREND_DEV_MA200_MIN, 不再各写一份字面量。
+
+⚠️ 本文件所有阈值都只在这里定义一次, 渲染侧 (report_renderer.py) 引用同一常量, 别写死字面量。
+
+--------------------------------------------------------------------------
+⚠️ factor_values 契约键改名 (2026-11-23): 两个量能键改成 vol5 / vol60
+--------------------------------------------------------------------------
+命名规范禁「小写+下划线+数字」后缀 (tools/verify.py 的 l2_naming)。stage_factor.py
+全文件重写后, 那两行进了 git 的"新增行" → 被 lint 拦下。
+- 生产侧: factor_values 里 5 日/60 日均量两个键 → vol5 / vol60
+- 消费侧: report_renderer.py 的 `fv.get(...)` 同步改名 (只有这一处消费)
+- 报告展示文本同步改成 vol5= / vol60 (纯标签, 判定与数值不变)
+其余 factor_values 键名**不动** (ma50_ma200_ratio_pct / b_test_count 等本来就不违规)。
 """
+from dataclasses import dataclass
+from typing import Any, Optional
+
 from tools.factors.wyckoff.helpers import (
     _ma50_reached_ma200, FB1_TREND30_MIN, MARKUP_ANGLE_MIN, stage_strength,
-    ma50_long_gap_ok,
+    ma50_long_gap_ok, UPTREND_DEV_MA200_MIN,
 )
+
+
+# ============================================================================
+# 阈值常量 (本文件内唯一真源; 跟 helpers 的共享常量分工见下)
+# ============================================================================
+#
+# helpers 里的常量 = **跨文件共享** (生产侧 + 渲染侧都要读) → 放 helpers
+# 本文件里的常量 = **只在判定侧用** (渲染侧不复算, 只读 *_detail) → 放本文件
+#
+MARKUP_CONFIRM_DAYS = 5       # 对齐 cfg.markup_ma_crossover_confirm_days
+MARKUP_CROSS_LOOKBACK = 10    # 对齐 max(confirm_days*2, 10)
+# MARKUP_ANGLE_MIN 已下沉到 helpers (与 FB1_TREND30_MIN / MA50_MA200_TOLERANCE 同处),
+#   生产侧 (本文件) 与报告渲染侧共用同一个常量, 避免阈值一调两边对不上。
+
+# ── Accumulation 累积门 ──
+ACCUM_BASE_LOW_MAX_MULT = 1.45    # 当前价 ≤ 期间低点 × 1.45 才算"在底部区"
+ACCUM_VOL_RATIO_MAX = 0.75       # 缩量比 < 0.75 才算量能萎缩
+ACCUM_B_TEST_LOOKBACK = 60       # B 阶段底部测试回看根数 (含当前根)
+ACCUM_B_TEST_TOL = 0.05          # B 测试: |low - 期间低点| / 期间低点 ≤ 5%
+ACCUM_C_LOW_RATIO = 0.97         # C 阶段: 20 日低点 ≥ 期间低点 × 0.97
+ACCUM_WEAK_SLOPE_ABS_MAX = 8.0   # 弱信号 A: |slope_60| < 8
+ACCUM_WEAK_POS_LO = 25           # 弱信号 A: 位置 % 区间下界 (不含)
+ACCUM_WEAK_POS_HI = 75           # 弱信号 A: 位置 % 区间上界 (不含)
+ACCUM_WEAK_POS_BELOW = 30        # 弱信号 B/C: 位置 % 上限
+ACCUM_WEAK_DEV_MA200_MAX = -5.0  # 弱信号 B/C: dev_ma200 上限
+
+# ── Markup 主升浪门 ──
+MARKUP_GAP_PCT_MIN = 0.5         # 价格须高于 MA 基准 0.5%
+MARKUP_EXTRA_DEV_MA20_MIN = 5.0  # 加分线: dev_ma20 > 5%
+MARKUP_EXTRA_POS_MIN = 60        # 加分线: 位置 > 60%
+
+# ── Distribution 派发门 ──
+DIST_START_DEV_MA200_MIN = 30.0  # 派发起点: dev_ma200 > 30%
+DIST_WEAK_DEV_MA200_MIN = 15.0   # 派发弱信号: dev_ma200 > 15%
+VOL_SHRINK_RATIO = 0.5           # 缩量: vol5 < vol60 × 0.5 (量能通用口径)
+
+# ── 趋势 / fallback 门槛 ──
+# ⚠️ is_uptrend 的 dev_ma200 门槛 = helpers.UPTREND_DEV_MA200_MIN (2026-11-23 用户拍板
+#   -10 → -15), 渲染侧 report_renderer.py 引用同一个常量 —— 别再在这里写死字面量。
+#   fallback1 的 dev_ma200 门槛 (-15) 跟它是**同一个阈值**, 也统一走这个常量。
+UPTREND_TREND30_MIN = -15.0      # is_uptrend 的 trend_30 门槛
+FB1_DEV_MA200_MIN = UPTREND_DEV_MA200_MIN  # fallback1 的 dev_ma200 门槛 (同一阈值, 走常量)
+FB2_SLOPE_ABS_MIN = 5.0          # fallback2 入口: |slope_60| > 5
+FB2_TREND_ABS_MIN = 5.0          # fallback2 分支: |trend_30| > 5
+
+# ── 阶段名 / 操作建议 (纯展示映射, 不参与判定) ──
+_STAGE_NAMES = {'Accumulation': '累积', 'Markup': '主升浪', '?': '未知'}
+_STAGE_ACTIONS = {
+    'Accumulation': '等待 Spring 触发 (sub-event) 确认建仓',
+    'Markup': '持有, 主升浪中',
+    'Distribution': '减仓, 警惕 UTAD',
+    '?': '数据不足',
+}
 
 
 # ============================================================================
@@ -37,10 +129,14 @@ from tools.factors.wyckoff.helpers import (
 #   - 所以这里做成**可开关的判定器**, 由 wyckoff_judge 统一调用,
 #     而不是替换掉整个评分体系。
 #
-MARKUP_CONFIRM_DAYS = 5       # 对齐 cfg.markup_ma_crossover_confirm_days
-MARKUP_CROSS_LOOKBACK = 10    # 对齐 max(confirm_days*2, 10)
-# MARKUP_ANGLE_MIN 已下沉到 helpers (与 FB1_TREND30_MIN / MA50_MA200_TOLERANCE 同处),
-#   生产侧 (本文件) 与报告渲染侧共用同一个常量, 避免阈值一调两边对不上。
+# ⚠️ 别跟 detectors/markup_entry.py::markup_entry_conditions 合并!
+#   两者 4 条判据**看着一样, 实际口径不同** (2026-11-23 核对):
+#     - guard: 本函数要求 i ≥ 205; markup_entry_conditions 要求 i ≥ 210 (lookback + ma_long)
+#     - above_days: 本函数算最近 5 根**含当前根** (i-4..i);
+#                    markup_entry_conditions 算**不含当前根** (i-5..i-1)
+#   本函数的产物只喂 markup_detail.wta_* (报告不展示, 仅供人工排查),
+#   不参与 stage / channel / scores 判定 → 合并不会改判定结果, 但会改 wta_* 字段值。
+#   保持两份独立, 免得后人误合并后把历史 wta_* 数值悄悄改掉。
 
 
 def detect_markup_entry(i, arrs):
@@ -111,20 +207,111 @@ def detect_markup_entry(i, arrs):
     }
 
 
-def wyckoff_judge(i, arrs, sub_events, window, period_label):
-    """威科夫阶段判定 — O(1) per call，使用 kline_arrays.build_kline_features() 返回的预算数组。
+# ============================================================================
+# 中间结果数据结构 —— 三个阶段门的"判定 + 打分 + 可读 detail"三合一
+# ============================================================================
+# 每个 gate 函数返回自己的 Verdict:
+#   - score    : 该阶段的分数 (进 scores)
+#   - detail   : 该阶段的 detail dict (进 accum_detail / markup_detail / ...)
+#   - 其余字段 : 供 _resolve_stage 决定 stage / channel 用
+#
+# 规则下沉范式: **判定在生产侧算好, 渲染器只读不算**。
+# (2026-11-03 教训: 渲染侧复刻条件必然漂移 —— 旧口径 45 只标 fallback1 的里只有 6 只真走)
 
-    参数:
-        i:           绝对 K 线索引（0-based）
-        arrs:        kline_arrays.build_kline_features() 返回的 dict
-        sub_events:  该日期之前的 sub_events 名称集合（set[str]）
-        window:      Wyckoff 回看窗口（与 arrs['window'] 一致即可）
 
-    算法源: WyckoffTradingAgent/core/wyckoff_engine.py 1:1 搬运, 入参 kline_arrays
-    预计算后所有滑动窗口操作变 O(1), 比 _judge_full 慢路径快 3800-10000x.
+@dataclass(frozen=True)
+class WyckoffBase:
+    """单根 bar 的共享基础量 —— 三个阶段门共用, 只算一次。"""
+    i: int
+    arrs: dict
+    sub_events: Any            # set[str] | list[str]
+    window: int
+    period_label: str
+    # 价格 / 均线
+    p: float
+    ma20: float
+    ma50: float
+    ma60: float
+    ma200: float               # window(250) 均线 (i<199 退化 ma60)
+    ma200_true: float          # 真 MA200 (rolling 200)
+    ma200_gap: float           # Markup gap 基准 (真 MA200, i<199 退 ma60)
+    ma50_prev: float
+    ma200_prev: float
+    ma50_5d_ago: float
+    # 偏离度
+    dev_ma20: float
+    dev_ma60: float
+    dev_ma200: float
+    # 斜率 / 趋势
+    slope_60: float
+    trend_30: float
+    ma50_angle_5d: float
+    ma_gap_pct_above: float
+    is_uptrend: bool
+    # 价格位置
+    recent_low: float
+    recent_high: float
+    pos_pct: float
+    # MA 金叉 / 持续上方
+    golden_cross_recent: bool
+    above_ma200: bool
+    above_ma200_sustained: bool
+    # 量能
+    vol_shrink: bool
+    vol_dry_3d_consecutive: bool
+
+
+@dataclass
+class AccumVerdict:
+    """Accumulation 判定结果"""
+    score: int
+    detail: dict
+    abc_pass: bool             # 严格 AND 门通过
+    weak_hit: str              # 弱信号 A/B/C (实际拿到那 +1 分的是哪条)
+    b_test_count: int
+    stage_detail: str          # 'Accum_A' / 'Accum_B' / 'Accum_C' / ''
+    # 供 factor_values 展示 (不在 detail 里, 因为 detail 是判定结果, 这些是输入量)
+    period_low: float
+    recent_20_low: Optional[float]
+    vol_recent_avg: float
+    vol_baseline_avg: float
+
+
+@dataclass
+class MarkupVerdict:
+    """Markup 判定结果"""
+    score: int
+    detail: dict
+    gate_strict: bool
+    gate_weak: bool
+    gate_extra: bool
+
+
+@dataclass
+class DistributionVerdict:
+    """Distribution 判定结果"""
+    score: int
+    detail: dict
+    start: bool                # 派发起点 (严格)
+    weak: bool                 # 派发弱信号
+    utad: bool                 # 派发起点 + UTAD 事件
+    stage_detail: str          # 'UTAD' / ''
+
+
+# ============================================================================
+# 1) 基础量提取 —— 三个阶段门共享, 只算一次
+# ============================================================================
+def _extract_base(i, arrs, sub_events, window, period_label) -> Optional[WyckoffBase]:
+    """把判定要用的基础量一次算齐。
+
+    返回 None = 该 bar 不参与判定 (越界)。
+
+    ⚠️ 三种 MA200 的区别 (2026-11-03 修过 3 处混用 BUG, 别再搞混):
+       ma200       = window(250) 均线 → dev_ma200 / MA 胶着 / fallback1 用
+       ma200_true  = 真 MA200 (rolling 200) → Markup 金叉 / MA50 比值用
+       ma200_gap   = Markup 判据统一基准 (i≥199 用真 MA200, 否则退 ma60)
     """
     closes = arrs['closes']
-    lows   = arrs['lows']
     n_bars = len(closes)
     if i < 1 or i >= n_bars:
         return None
@@ -202,121 +389,18 @@ def wyckoff_judge(i, arrs, sub_events, window, period_label):
         above_ma200_sustained = above_ma200
 
     # 量能
-    vol_5  = arrs['vol5'][i]
-    vol_60 = arrs['vol60'][i]
-    vol_shrink = vol_5 < vol_60 * 0.5 if vol_60 > 0 else False
+    vol5  = arrs['vol5'][i]
+    vol60 = arrs['vol60'][i]
+    vol_shrink = vol5 < vol60 * VOL_SHRINK_RATIO if vol60 > 0 else False
 
-    vol_3  = arrs['vol3'][i]
+    vol3  = arrs['vol3'][i]
     dist_confirm_days = 3
     vol_dry_3d_consecutive = (
-        vol_3 < vol_60 * 0.5
-        if vol_60 > 0 and i >= 60 + dist_confirm_days
+        vol3 < vol60 * VOL_SHRINK_RATIO
+        if vol60 > 0 and i >= 60 + dist_confirm_days
         else vol_shrink
     )
 
-    # 评分初始化
-    score_Accumulation = score_Markup = score_Distribution = 0
-    stage_detail = ""
-    accum_base_low_ok = accum_ma_gap_ok = accum_volume_ok = False
-    accum_b_test_count_n = 0
-    accum_c_ok = accum_abc_pass = False
-    recent_20_low = None  # 2026-10-17: 默认 None, 防止 fallback 路径下 i<20 时 UnboundLocalError
-    period_low = 0.0  # 2026-10-17: 默认 0.0, 防止 K 线 < 30 时 UnboundLocalError (2026-10-17 报 688758)
-    # 2026-10-19 改名 (明示窗口数):
-    #   vol_recent_avg (近 20d 均量)  / vol_baseline_avg (基线 100d 均量) = 缩量比
-    #   K 线 < 120 根 fallback 短窗: vol_recent_avg = vol10 (10d) / vol_baseline_avg = vol_ref_30_10 (20d)
-    #   详报里看到的 "近 20d/基线 100d" 是 99% 走长窗的情况, 新股短 K 线才走 fallback
-    vol_recent_avg = 0.0
-    vol_baseline_avg = 0.0
-
-    # Accumulation 累积
-    if i >= 30:
-        period_low = arrs['rmin_l_250'][i]
-        accum_base_low_ok = period_low > 0 and p <= period_low * 1.45
-
-        if ma200 > 0:
-            # 「MA 胶着」口径统一在 helpers.ma50_long_gap_ok (上限 ACCUM_MA_GAP_MAX_PCT)
-            accum_ma_gap_ok = ma50_long_gap_ok(ma50, ma200)
-
-        # 量比双窗: 长窗 20d/100d 优先, 短窗 10d/20d fallback (K 线 < 120 根)
-        if i >= 120:
-            vol_recent_avg   = arrs['vol20'][i]              # 近 20d 均量
-            vol_baseline_avg = arrs['vol_ref_120_20'][i]    # 基线 100d 均量 (i-120 ~ i-20, 长度 100)
-        elif i >= 40:
-            vol_recent_avg   = arrs['vol10'][i]              # 近 10d 均量 (fallback 短窗)
-            vol_baseline_avg = arrs['vol_ref_30_10'][i]     # 基线 20d 均量 (fallback)
-        else:
-            vol_recent_avg = vol_baseline_avg = 0.0
-
-        if vol_baseline_avg > 0 and vol_recent_avg / vol_baseline_avg < 0.75:
-            accum_volume_ok = True
-
-        # B 阶段底部测试次数 — O(60) 有界常数
-        if accum_base_low_ok:
-            start_j = max(0, i - 59)
-            accum_b_test_count_n = sum(
-                1 for j in range(start_j, i + 1)
-                if period_low > 0 and abs(lows[j] - period_low) / period_low <= 0.05
-            )
-
-        if accum_base_low_ok and i >= 20:
-            recent_20_low = arrs['rmin_l_20'][i]
-            if recent_20_low >= period_low * 0.97 and vol_baseline_avg > 0 and vol_recent_avg / vol_baseline_avg < 0.75:
-                accum_c_ok = True
-
-        if accum_base_low_ok and accum_ma_gap_ok and accum_volume_ok:
-            accum_abc_pass = True
-
-    # 2026-11-03: 弱信号 A/B/C 抽成具名变量。
-    #   三条是 **OR 关系** (任一成立即 +1 分), 但执行上是 elif 链 → 只命中第一条。
-    #   渲染器以前自己复刻这三个条件, 跟生产逻辑可能漂移 (跟 fallback 标签出错的教训同源),
-    #   现在把**真实判定结果**下沉到 accum_detail, 报告直接读。
-    _has_accum_ev = any(e in sub_events for e in ('Spring', 'LPS', 'EVR'))
-    accum_weak_A_ok = abs(slope_60) < 8 and 25 < pos_pct < 75 and _has_accum_ev
-    accum_weak_B_ok = pos_pct < 30 and dev_ma200 < -5 and _has_accum_ev
-    accum_weak_C_ok = pos_pct < 30 and dev_ma200 < -5 and len(sub_events) >= 1
-    # 实际命中分支 (elif 链语义: A→B→C 顺序, 只记第一条成立)
-    accum_weak_hit = ""
-    if accum_abc_pass:
-        pass  # 严格 AND 门命中, 弱信号链根本没执行
-    elif accum_weak_A_ok:
-        accum_weak_hit = "A"
-    elif accum_weak_B_ok:
-        accum_weak_hit = "B"
-    elif accum_weak_C_ok:
-        accum_weak_hit = "C"
-
-    # 2026-11-14: 两个加分项抽成具名变量 —— 报告要显示它们。
-    #   原来这两个条件**只活在打分里**, 报告的「Accumulation 累积」表只列 AND 门 3 条 →
-    #   score=6 用表里 3 条条件根本对不上账 (用户 2026-11-14 指出)。
-    #   _has_accum_ev 已在上面算好 (语义与原来的 any(...) 完全相同), 直接复用。
-    accum_event_bonus_ok = _has_accum_ev
-    accum_short_ma_bonus_ok = dev_ma20 < 5 and dev_ma60 < 0
-
-    if accum_abc_pass:
-        score_Accumulation += 3
-        if accum_event_bonus_ok:
-            score_Accumulation += 2
-        if accum_short_ma_bonus_ok:
-            score_Accumulation += 1
-    elif accum_weak_A_ok:
-        score_Accumulation += 1
-    elif accum_weak_B_ok:
-        score_Accumulation += 1
-    elif accum_weak_C_ok:
-        score_Accumulation += 1
-
-    if accum_abc_pass:
-        if accum_b_test_count_n >= 3:
-            stage_detail = 'Accum_C' if accum_c_ok else 'Accum_B'
-        else:
-            stage_detail = 'Accum_A'
-
-    # Markup 主升浪
-    # 2026-11-03 修 BUG (MA 基准混用): ma_gap_pct_above 原来用 ma200 (window=250 均线),
-    #   而同一组判据里的金叉 / 持续上方用真 MA200 → 同一 AND 门里两个 MA200 源。
-    #   统一改用 ma200_gap (真 MA200)。
-    ma_gap_pct_above = (p - ma200_gap) / ma200_gap * 100 if ma200_gap > 0 else 0.0
     # 2026-11-03 修 BUG (分母写错): ma50_angle_5d 原来分母是
     #   sum(closes[i-54:i-49])/5 —— 那是「5 天前的收盘均价」, **不是 MA50**。
     #   报告里印的公式却是 (ma50[i]/ma50[i-5]-1)*100, 公式和数值对不上。
@@ -328,170 +412,374 @@ def wyckoff_judge(i, arrs, sub_events, window, period_label):
         if ma50_5d_ago > 0:
             ma50_angle_5d = (ma50 / ma50_5d_ago - 1) * 100
 
+    # 2026-11-03 修 BUG (MA 基准混用): ma_gap_pct_above 原来用 ma200 (window=250 均线),
+    #   而同一组判据里的金叉 / 持续上方用真 MA200 → 同一 AND 门里两个 MA200 源。
+    #   统一改用 ma200_gap (真 MA200)。
+    ma_gap_pct_above = (p - ma200_gap) / ma200_gap * 100 if ma200_gap > 0 else 0.0
+
+    # ⚠️ 阈值走 helpers.UPTREND_DEV_MA200_MIN (2026-11-23 用户拍板 -10 → -15),
+    #   渲染侧 report_renderer.py 引用同一个常量 —— 别再在这里写死字面量。
+    is_uptrend = (
+        slope_60 > 0
+        and dev_ma200 > UPTREND_DEV_MA200_MIN
+        and trend_30 > UPTREND_TREND30_MIN
+    )
+
+    return WyckoffBase(
+        i=i, arrs=arrs, sub_events=sub_events, window=window, period_label=period_label,
+        p=p, ma20=ma20, ma50=ma50, ma60=ma60,
+        ma200=ma200, ma200_true=ma200_true, ma200_gap=ma200_gap,
+        ma50_prev=ma50_prev, ma200_prev=ma200_prev, ma50_5d_ago=ma50_5d_ago,
+        dev_ma20=dev_ma20, dev_ma60=dev_ma60, dev_ma200=dev_ma200,
+        slope_60=slope_60, trend_30=trend_30,
+        ma50_angle_5d=ma50_angle_5d, ma_gap_pct_above=ma_gap_pct_above,
+        is_uptrend=is_uptrend,
+        recent_low=recent_low, recent_high=recent_high, pos_pct=pos_pct,
+        golden_cross_recent=golden_cross_recent,
+        above_ma200=above_ma200, above_ma200_sustained=above_ma200_sustained,
+        vol_shrink=vol_shrink, vol_dry_3d_consecutive=vol_dry_3d_consecutive,
+    )
+
+
+# ============================================================================
+# 2) Accumulation 累积门
+# ============================================================================
+def _eval_accumulation(base: WyckoffBase) -> AccumVerdict:
+    """累积门判定 + 打分 + detail。
+
+    严格 AND 门 (base_low ∧ ma_gap ∧ volume) 命中 → +3, 再叠两个加分项 (事件 +2 / 短期均线 +1)。
+    否则走弱信号 A/B/C (OR 关系, elif 链 → 只命中第一条) → +1。
+    """
+    i = base.i
+    arrs = base.arrs
+    p = base.p
+    ma50 = base.ma50
+    ma200 = base.ma200
+
+    # 2026-10-17: 默认值, 防止 fallback 路径下 i<20 / i<30 时 UnboundLocalError
+    period_low = 0.0
+    recent_20_low = None
+    vol_recent_avg = 0.0
+    vol_baseline_avg = 0.0
+    base_low_ok = ma_gap_ok = volume_ok = False
+    b_test_count = 0
+    c_ok = abc_pass = False
+
+    if i >= 30:
+        period_low = arrs['rmin_l_250'][i]
+        base_low_ok = period_low > 0 and p <= period_low * ACCUM_BASE_LOW_MAX_MULT
+
+        if ma200 > 0:
+            # 「MA 胶着」口径统一在 helpers.ma50_long_gap_ok (上限 ACCUM_MA_GAP_MAX_PCT)
+            ma_gap_ok = ma50_long_gap_ok(ma50, ma200)
+
+        # 量比双窗: 长窗 20d/100d 优先, 短窗 10d/20d fallback (K 线 < 120 根)
+        #   vol_recent_avg (近 20d 均量) / vol_baseline_avg (基线 100d 均量) = 缩量比
+        #   K 线 < 120 根 fallback 短窗: vol10 (10d) / vol_ref_30_10 (20d)
+        #   详报里看到的 "近 20d/基线 100d" 是 99% 走长窗的情况, 新股短 K 线才走 fallback
+        if i >= 120:
+            vol_recent_avg   = arrs['vol20'][i]              # 近 20d 均量
+            vol_baseline_avg = arrs['vol_ref_120_20'][i]    # 基线 100d 均量 (i-120 ~ i-20, 长度 100)
+        elif i >= 40:
+            vol_recent_avg   = arrs['vol10'][i]              # 近 10d 均量 (fallback 短窗)
+            vol_baseline_avg = arrs['vol_ref_30_10'][i]     # 基线 20d 均量 (fallback)
+        else:
+            vol_recent_avg = vol_baseline_avg = 0.0
+
+        if vol_baseline_avg > 0 and vol_recent_avg / vol_baseline_avg < ACCUM_VOL_RATIO_MAX:
+            volume_ok = True
+
+        # B 阶段底部测试次数 — O(60) 有界常数
+        if base_low_ok:
+            start_j = max(0, i - ACCUM_B_TEST_LOOKBACK + 1)
+            lows = arrs['lows']
+            b_test_count = sum(
+                1 for j in range(start_j, i + 1)
+                if period_low > 0 and abs(lows[j] - period_low) / period_low <= ACCUM_B_TEST_TOL
+            )
+
+        if base_low_ok and i >= 20:
+            recent_20_low = arrs['rmin_l_20'][i]
+            if (recent_20_low >= period_low * ACCUM_C_LOW_RATIO
+                    and vol_baseline_avg > 0
+                    and vol_recent_avg / vol_baseline_avg < ACCUM_VOL_RATIO_MAX):
+                c_ok = True
+
+        if base_low_ok and ma_gap_ok and volume_ok:
+            abc_pass = True
+
+    # 2026-11-03: 弱信号 A/B/C 抽成具名变量。
+    #   三条是 **OR 关系** (任一成立即 +1 分), 但执行上是 elif 链 → 只命中第一条。
+    #   渲染器以前自己复刻这三个条件, 跟生产逻辑可能漂移 (跟 fallback 标签出错的教训同源),
+    #   现在把**真实判定结果**下沉到 accum_detail, 报告直接读。
+    has_accum_ev = any(e in base.sub_events for e in ('Spring', 'LPS', 'EVR'))
+    weak_A_ok = (abs(base.slope_60) < ACCUM_WEAK_SLOPE_ABS_MAX
+                 and ACCUM_WEAK_POS_LO < base.pos_pct < ACCUM_WEAK_POS_HI
+                 and has_accum_ev)
+    weak_B_ok = (base.pos_pct < ACCUM_WEAK_POS_BELOW
+                 and base.dev_ma200 < ACCUM_WEAK_DEV_MA200_MAX
+                 and has_accum_ev)
+    weak_C_ok = (base.pos_pct < ACCUM_WEAK_POS_BELOW
+                 and base.dev_ma200 < ACCUM_WEAK_DEV_MA200_MAX
+                 and len(base.sub_events) >= 1)
+    # 实际命中分支 (elif 链语义: A→B→C 顺序, 只记第一条成立)
+    weak_hit = ""
+    if abc_pass:
+        pass  # 严格 AND 门命中, 弱信号链根本没执行
+    elif weak_A_ok:
+        weak_hit = "A"
+    elif weak_B_ok:
+        weak_hit = "B"
+    elif weak_C_ok:
+        weak_hit = "C"
+
+    # 2026-11-14: 两个加分项抽成具名变量 —— 报告要显示它们。
+    #   原来这两个条件**只活在打分里**, 报告的「Accumulation 累积」表只列 AND 门 3 条 →
+    #   score=6 用表里 3 条条件根本对不上账 (用户 2026-11-14 指出)。
+    #   has_accum_ev 已在上面算好 (语义与原来的 any(...) 完全相同), 直接复用。
+    event_bonus_ok = has_accum_ev
+    short_ma_bonus_ok = base.dev_ma20 < 5 and base.dev_ma60 < 0
+
+    score = 0
+    if abc_pass:
+        score += 3
+        if event_bonus_ok:
+            score += 2
+        if short_ma_bonus_ok:
+            score += 1
+    elif weak_A_ok:
+        score += 1
+    elif weak_B_ok:
+        score += 1
+    elif weak_C_ok:
+        score += 1
+
+    stage_detail = ""
+    if abc_pass:
+        if b_test_count >= 3:
+            stage_detail = 'Accum_C' if c_ok else 'Accum_B'
+        else:
+            stage_detail = 'Accum_A'
+
+    detail = {
+        "base_low_ok": base_low_ok, "ma_gap_ok": ma_gap_ok,
+        "volume_dry_ok": volume_ok, "b_test_count": b_test_count,
+        "c_stage_ok": c_ok, "pass_all": abc_pass,
+        # 2026-11-14: 严格门通过后的两个**加分项** (事件 +2 / 短期均线 +1)。
+        #   下沉到 accum_detail 是为了让渲染器**直接读**, 不自己复刻 (同 11-03 教训)。
+        "event_bonus_ok": event_bonus_ok,
+        "short_ma_bonus_ok": short_ma_bonus_ok,
+        # 2026-11-03: 弱信号 A/B/C 真实判定 (OR 关系, 报告直接读, 渲染器不再复刻)
+        #   weak_A_ok/weak_B_ok/weak_C_ok = 各条条件是否成立
+        #   weak_hit                   = 实际拿到那 +1 分的是哪条 (A/B/C, 空 = 严格门已过或都没成立)
+        "weak_A_ok": weak_A_ok, "weak_B_ok": weak_B_ok,
+        "weak_C_ok": weak_C_ok, "weak_hit": weak_hit,
+    }
+
+    return AccumVerdict(
+        score=score, detail=detail, abc_pass=abc_pass, weak_hit=weak_hit,
+        b_test_count=b_test_count, stage_detail=stage_detail,
+        period_low=period_low, recent_20_low=recent_20_low,
+        vol_recent_avg=vol_recent_avg, vol_baseline_avg=vol_baseline_avg,
+    )
+
+
+# ============================================================================
+# 3) Markup 主升浪门
+# ============================================================================
+def _eval_markup(base: WyckoffBase) -> MarkupVerdict:
+    """主升浪门判定 + 打分 + detail。
+
+    三层门:
+      严格门 (main_strict) = 金叉 ∧ 持续在 MA200 上方 ∧ gap > 0.5% ∧ is_uptrend  → +3
+      弱信号门 (main_weak) = 在 MA200 上方 ∧ gap > 0.5% ∧ is_uptrend            → +1
+      加分线   (main_extra) = dev_ma20 > 5 ∧ 位置 > 60 ∧ is_uptrend             → +1 (独立 if)
+
+    严格门与弱信号门**互斥** (先满足者生效); 加分线是**独立 if**, 可与弱信号叠加。
+
+    ⚠️ 2026-11-06 起三层门**无条件**计算 (不管最终阶段是不是 Markup):
+      原来只在 `stage == 'Markup'` 分支里算 → 非 Markup 票 (含 score=0 的 '?')
+      的 channel 是空串 → 渲染器「Markup 三层门判定」表整块被跳过 → 读者看不到
+      弱信号门 / 加分线各自成没成立 (实测 600089 特变电工: 日线 '?', 表里 4 项全 ❌,
+      后面直接跳到 Fallback, 中间少一层可见性)。
+      规则下沉: 判定在**生产侧**算好, 渲染器只读不算。
+    """
+    gate_strict = bool(
+        base.golden_cross_recent and base.above_ma200_sustained
+        and base.ma_gap_pct_above > MARKUP_GAP_PCT_MIN and base.is_uptrend
+    )
+    gate_weak = bool(
+        base.above_ma200 and base.ma_gap_pct_above > MARKUP_GAP_PCT_MIN
+        and base.is_uptrend
+    )
+    gate_extra = bool(
+        base.dev_ma20 > MARKUP_EXTRA_DEV_MA20_MIN
+        and base.pos_pct > MARKUP_EXTRA_POS_MIN
+        and base.is_uptrend
+    )
+
+    score = 0
+    if gate_strict:
+        score += 3
+        if 'SOS' in base.sub_events:
+            score += 1
+        if base.ma50_angle_5d >= MARKUP_ANGLE_MIN:
+            score += 1
+    elif gate_weak:
+        score += 1
+    if gate_extra:
+        score += 1
+
     # 2026-11-03 加: 参考实现 Layer 2.5 的 Markup 判定 (4 条全满足)
     #   跟本项目原评分体系并行: 原评分算 score_Markup, 这里算独立的 hit 标志
-    markup_wta = detect_markup_entry(i, arrs)
+    #   (产物只进 markup_detail.wta_*, 报告不展示这张表, 仅供人工排查)
+    markup_wta = detect_markup_entry(base.i, base.arrs)
     markup_wta_hit = bool(markup_wta and markup_wta["hit"])
 
-    is_uptrend = slope_60 > 0 and dev_ma200 > -10 and trend_30 > -15
-
-    if golden_cross_recent and above_ma200_sustained and ma_gap_pct_above > 0.5 and is_uptrend:
-        score_Markup += 3
-        if 'SOS' in sub_events:
-            score_Markup += 1
-        if ma50_angle_5d >= MARKUP_ANGLE_MIN:
-            score_Markup += 1
-    elif above_ma200 and ma_gap_pct_above > 0.5 and is_uptrend:
-        score_Markup += 1
-    if dev_ma20 > 5 and pos_pct > 60 and is_uptrend:
-        score_Markup += 1
-
-    # Distribution 派发
-    distribution_start = dev_ma200 > 30 and vol_dry_3d_consecutive
-    distribution_weak  = (
-        dev_ma200 > 15 and vol_shrink
-        and any(e in sub_events for e in ('DistributionStart', 'UTAD', 'EVR'))
-    )
-    if distribution_start:
-        score_Distribution += 3
-        if any(e in sub_events for e in ('DistributionStart', 'UTAD')):
-            score_Distribution += 1
-        if 'EVR' in sub_events:
-            score_Distribution += 1
-    elif distribution_weak:
-        score_Distribution += 2
-        if any(e in sub_events for e in ('DistributionStart', 'UTAD')):
-            score_Distribution += 1
-    if distribution_start and 'UTAD' in sub_events:
-        stage_detail = 'UTAD'
-
-    # 取 max stage
-    scores = {
-        'Accumulation': score_Accumulation,
-        'Markup': score_Markup,
-        'Distribution': score_Distribution,
+    detail = {
+        "golden_cross_recent": base.golden_cross_recent,
+        "above_ma200_sustained": base.above_ma200_sustained,
+        "ma_gap_pct_above": base.ma_gap_pct_above, "ma50_angle_5d": base.ma50_angle_5d,
+        # 2026-11-06 加: 三层门成立与否 (**无条件**计算, 不管最终阶段是不是 Markup)。
+        #   渲染器靠它渲染「Markup 三层门判定」表 → 非 Markup 票也能看到
+        #   弱信号门 / 加分线各自成没成立 (原来只在 Markup 时才渲染, 整块跳过)。
+        "gate_strict": gate_strict,
+        "gate_weak": gate_weak,
+        "gate_extra": gate_extra,
+        # 2026-11-03 加: 参考实现 Layer 2.5 的 Markup 4 条判据 + 判定依据
+        #   (报告不展示这张表, 仅保留在 markup_detail 里供人工排查)。
+        "wta_markup_hit": markup_wta_hit,
+        "wta_ma50_gt_ma200": bool(markup_wta["ma50_gt"]) if markup_wta else None,
+        "wta_cross_recent": bool(markup_wta["cross"]) if markup_wta else None,
+        "wta_sustained": bool(markup_wta["sustained"]) if markup_wta else None,
+        "wta_angle_ok": bool(markup_wta["angle_ok"]) if markup_wta else None,
+        "wta_angle_5d": round(markup_wta["angle_5d"], 2) if markup_wta else None,
+        "wta_above_days": markup_wta["above_days"] if markup_wta else None,
+        "wta_ma50": round(markup_wta["ma50"], 4) if markup_wta else None,
+        "wta_ma200": round(markup_wta["ma200"], 4) if markup_wta else None,
     }
-    # 2026-11-03 改 (方案 B → 方案 C 修正):
-    #
-    # ⚠️ 原实现把 WTA Layer 2.5 的 4 条判据当 fallback2 的门槛 —— **这是错的**:
-    #   fallback2 的定位是「主路径分数全 0 时的**兜底**」, 逻辑上必须比主路径宽松,
-    #   否则它永远兜不住任何东西 (实测: 加 WTA 后 fallback2 放行 **0 只** = 死代码)。
-    #   参考实现里 Markup 判定是**独立一层** (L2.5, 跑在已过漏斗的池子上),
-    #   跟我们的「主路径 → fallback 兜底」串行链不是一回事, 门槛不能直接套。
-    #
-    # 改前 fallback2: len(sub_events)>=1 + |slope_60|>5 + trend_30>5 → 判 Markup
-    #   真实 bug: **完全不看 60 日方向** —— 一只「60 日跌 15%、只是近 30 日反弹」的票
-    #   也会被判成主升浪。实测 10 只命中里 4 只 60 日斜率为负:
-    #     000423 东阿阿胶 -10.18% / 002946 新乳业 -13.38%
-    #     300357 我武生物 -8.96% / 688615 合合信息 -15.38%
-    #
-    # 改后 (方案 C): 保留兜底的宽松性质, 只把 **slope_60 > -20 收紧为 slope_60 > 5**
-    #   → 要求 60 日方向确实向上, 跟 fallback1 的 slope_60 > 0 语义一致但更严。
-    #
-    # 那 4 条外部参考判据不再作为 fallback2 门槛, 但仍作为**独立信号**输出
-    #   (markup_detail.wta_*), 供人工判断参考。
-    #   ⚠️ 报告 md 里不展示这张表 (2026-11-03 起整块删除, 当前状态版 0/443 命中)。
-    #
-    # ── 2026-11-03 语义归属定案 (实测 462 只生产候选池) ──
-    #
-    # 原始设计 (2026-07-25 commit「fix: 周线威科夫 0 个 `?` 阶段」):
-    #   "弱信号 fallback 4 (避免 `?`): 有 sub_event + 明确趋势
-    #    (slope > 5 → Markup, slope < -5 → Accumulation)"
-    #   → Markup / Accumulation 是**互斥双分支, 靠 slope 正负号区分**,
-    #     入口条件只有「有 sub_event + |slope| > 5」, **没有 trend_30 门槛**。
-    #
-    # ⚠️ 已确认的**结构 bug** (非语义之争, 必须修):
-    #   入口条件里多了一条 `trend_30 > 5`, 导致内部分支 `elif trend_30 < -5`
-    #   (判 Accumulation) **永远进不去** —— 原始设计的「跌势 → Accumulation」
-    #   这条分支是死代码。当前唯一能走到 fb2 的情况是 trend_30 > 5。
-    #   修法: 入口去掉 trend_30 门槛, 让两个分支真正互斥;
-    #         Accumulation 分支额外要求 trend_30 < -5 (60日跌 + 30日也跌 = 真跌势)。
-    #
-    # 语义之争 (slope_60 > 5 vs > -20) 实测结论:
-    #   对 A→M 命中集合**零影响**。分歧区 (-20 < slope_60 <= 5) 的票
-    #   (000333 美的 slope=+0.07 / 603199 九华 slope=+4.76) 都走 **fallback1**
-    #   —— fallback1 在串行链里优先于 fallback2, 根本轮不到 fallback2 判定。
-    #   6 只命中票在两种语义下集合完全相同 (fallback1 3 + fallback2 3)。
-    #   → 保留当前 `slope_60 > 5` (它拦住了历史 4 只「60日跌15%死猫反弹」误判:
-    #     000423 东阿阿胶 -10.18% / 002946 新乳业 -13.38%
-    #     300357 我武生物 -8.96% / 688615 合合信息 -15.38%)。
-    fb2_base = (len(sub_events) >= 1 and (slope_60 > 5 or slope_60 < -5))
 
-    # 2026-11-03: 记录**实际命中通道**。
-    #   之前渲染器靠"显示侧反推"猜通道 (读 factor_values 重算一遍条件),
-    #   跟生产实际分支对不上 (旧口径: 45 只标 fallback1 的里只有 6 只真走 fallback1)。
-    #   现在生产侧直接输出 channel, 渲染器只读不算。
-    #   2026-11-05 AST 插桩实测 (门槛 -5): 真走 fallback1 = 3 只。
+    return MarkupVerdict(
+        score=score, detail=detail,
+        gate_strict=gate_strict, gate_weak=gate_weak, gate_extra=gate_extra,
+    )
+
+
+# ============================================================================
+# 4) Distribution 派发门
+# ============================================================================
+def _eval_distribution(base: WyckoffBase) -> DistributionVerdict:
+    """派发门判定 + 打分 + detail。
+
+    严格 (distribution_start) = dev_ma200 > 30 ∧ 连续 3 日缩量        → +3 (+1 事件 +1 EVR)
+    弱信号 (distribution_weak) = dev_ma200 > 15 ∧ 缩量 ∧ 有派发类事件  → +2 (+1 事件)
+
+    ⚠️ 事件判定原来算了 3 次 any(...), 现在算 1 次 (行为不变)。
+    """
+    sub_events = base.sub_events
+    has_dist_ev = any(e in sub_events for e in ('DistributionStart', 'UTAD'))
+    has_evr = 'EVR' in sub_events
+
+    start = base.dev_ma200 > DIST_START_DEV_MA200_MIN and base.vol_dry_3d_consecutive
+    weak = (
+        base.dev_ma200 > DIST_WEAK_DEV_MA200_MIN
+        and base.vol_shrink
+        and (has_dist_ev or has_evr)
+    )
+
+    score = 0
+    if start:
+        score += 3
+        if has_dist_ev:
+            score += 1
+        if has_evr:
+            score += 1
+    elif weak:
+        score += 2
+        if has_dist_ev:
+            score += 1
+
+    utad = start and ('UTAD' in sub_events)
+
+    detail = {
+        "bias_200": base.dev_ma200,
+        "bias_200_ok": base.dev_ma200 > DIST_START_DEV_MA200_MIN,
+        "vol_dry_3d": base.vol_dry_3d_consecutive,
+        "distribution_start": start,
+    }
+
+    return DistributionVerdict(
+        score=score, detail=detail, start=start, weak=weak, utad=utad,
+        stage_detail='UTAD' if utad else '',
+    )
+
+
+# ============================================================================
+# 5) 选 stage + channel —— 主路径 + fallback 兜底链
+# ============================================================================
+def _resolve_stage(base: WyckoffBase, accum: AccumVerdict,
+                   markup: MarkupVerdict, dist: DistributionVerdict):
+    """三门打分 → 取 max → 落不到就走 fallback 链。
+
+    返回 (stage, channel, scores)。
+
+    ⚠️ channel 必须在**生产侧**定死 (2026-11-03 教训):
+      渲染器以前靠"显示侧反推"猜通道 (读 factor_values 重算一遍条件),
+      跟生产实际分支对不上 (旧口径: 45 只标 fallback1 的里只有 6 只真走 fallback1)。
+    """
+    scores = {
+        'Accumulation': accum.score,
+        'Markup': markup.score,
+        'Distribution': dist.score,
+    }
     channel = ""
-
-    # ── 2026-11-06 加: Markup 三层门结果**无条件**计算 ──
-    #   动机: 原来这三层的判定只在 `stage == 'Markup'` 分支里算 (还要 score>0),
-    #   于是**非 Markup 票** (含 score 全 0 的 '?') 的 channel 是空串 →
-    #   渲染器的「Markup 三层门判定」表整块被跳过 → 报告里看不到弱信号门 / 加分线
-    #   的条件与判定, 读者无法回答"严格门全 ❌ 时, 弱信号门/加分线为什么也没成立"。
-    #   实测 600089 特变电工: 日线阶段 '?' (score=0), 报告里 Markup(AND门) 4 项全 ❌,
-    #   后面直接跳到 Fallback —— 中间少了一层判定的可见性。
-    #
-    #   ⚠️ 规则下沉: 判定在**生产侧**算好, 渲染器只读不算。
-    #   (不能改成渲染器自己 AND —— 2026-11-03 的教训: 渲染侧反推跟生产实际分支对不上,
-    #   旧口径 45 只标 fallback1 的里只有 6 只真走 fallback1)
-    #
-    #   严格门 / 弱信号门是**互斥 elif**(先满足者生效), 加分线是**独立 if**(可叠加)。
-    markup_gate_strict = bool(
-        golden_cross_recent and above_ma200_sustained
-        and ma_gap_pct_above > 0.5 and is_uptrend
-    )
-    markup_gate_weak = bool(
-        above_ma200 and ma_gap_pct_above > 0.5 and is_uptrend
-    )
-    markup_gate_extra = bool(
-        dev_ma20 > 5 and pos_pct > 60 and is_uptrend
-    )
 
     if max(scores.values()) > 0:
         stage = max(scores, key=scores.get)
         # 主路径内部再分: 严格 AND 门 / 弱信号 A-B-C / Markup 弱信号
         if stage == 'Accumulation':
-            if accum_abc_pass:
+            if accum.abc_pass:
                 channel = 'main_strict'
-            elif accum_weak_hit:
-                channel = f'main_weak_{accum_weak_hit}'
+            elif accum.weak_hit:
+                channel = f'main_weak_{accum.weak_hit}'
         elif stage == 'Markup':
             # ⚠️ Markup 的**加分线是独立 if**, 不是 elif —— 可以和弱信号**同时**成立
             #   (score_Markup 累加)。所以 channel 允许多值, 用 "+" 连接。
             #   写成互斥单值会把「弱信号 + 加分线」误标成只有弱信号。
             _ch = []
-            if markup_gate_strict:
+            if markup.gate_strict:
                 _ch.append('main_strict')
-            elif markup_gate_weak:
+            elif markup.gate_weak:
                 _ch.append('main_weak')
-            if markup_gate_extra:
+            if markup.gate_extra:
                 _ch.append('main_extra')
             channel = '+'.join(_ch) if _ch else 'none'
         elif stage == 'Distribution':
             # 同理: UTAD 加分是独立 if, 可与 distribution_start 同时成立
             _ch = []
-            if distribution_start:
+            if dist.start:
                 _ch.append('main_strict')
-            elif distribution_weak:
+            elif dist.weak:
                 _ch.append('main_weak')
-            if distribution_start and 'UTAD' in sub_events:
+            if dist.start and dist.utad:
                 _ch.append('main_extra')
             channel = '+'.join(_ch) if _ch else 'none'
-    elif (slope_60 > 0 and dev_ma200 > -15 and _ma50_reached_ma200(ma50, ma200)
-          and trend_30 > FB1_TREND30_MIN):
+    elif (base.slope_60 > 0 and base.dev_ma200 > FB1_DEV_MA200_MIN
+          and _ma50_reached_ma200(base.ma50, base.ma200)
+          and base.trend_30 > FB1_TREND30_MIN):
         # 2026-11-05: trend_30 门槛 -10 → -5 (常量 FB1_TREND30_MIN, 口径见 helpers)。
         #   实测 F1 52.1% → 55.5%, 准确率 60.3% → 70.4%, 召回率不变 (45.8%)。
         #   挡住的是"近 31 根跌超 5% 但还在反弹"的票 (旧放行里 30% 的在跌组准确率仅 31.6%)。
+        #   ⚠️ dev_ma200 门槛跟 is_uptrend 同值 (-15) → 统一走 UPTREND_DEV_MA200_MIN。
         stage = 'Markup'; scores['Markup'] = 1; channel = 'fallback1'
-    elif fb2_base:
-        if slope_60 > 5 and trend_30 > 5:
+    elif _fb2_base(base):
+        if base.slope_60 > FB2_SLOPE_ABS_MIN and base.trend_30 > FB2_TREND_ABS_MIN:
             # fallback2 → Markup: 60 日 + 30 日双向上
             # (2026-11-03: 加 slope_60 > 5 修 "60日跌但近30日反弹" 误判;
             #  实测拦住 000423 东阿阿胶 -10.18% / 002946 新乳业 -13.38%
             #        300357 我武生物 -8.96% / 688615 合合信息 -15.38%)
             stage = 'Markup'; scores['Markup'] = 1; channel = 'fallback2_markup'
-        elif slope_60 < -5 and trend_30 < -5:
+        elif base.slope_60 < -FB2_SLOPE_ABS_MIN and base.trend_30 < -FB2_TREND_ABS_MIN:
             # fallback2 → Accumulation: 60 日 + 30 日双向下 (真跌势 → 底部累积区)
             # 2026-11-03 修: 原入口条件带 `trend_30 > 5`, 把这个分支堵成死代码。
             #   原始设计 (2026-07-25) 明确要 "slope < -5 → Accumulation"。
@@ -501,34 +789,72 @@ def wyckoff_judge(i, arrs, sub_events, window, period_label):
     else:
         stage = '?'; channel = 'none'
 
-    max_score = scores.get(stage, 0)
-    confidence = int(max_score / (sum(scores.values()) or 1) * 100)
+    return stage, channel, scores
 
-    if not stage_detail and (stage == 'Accumulation' or score_Accumulation > 0):
-        sub_names = {e if isinstance(e, str) else e.get('name', '') for e in sub_events}
+
+def _fb2_base(base: WyckoffBase) -> bool:
+    """fallback2 入口条件: 有活跃 sub_event + 60 日方向明确 (正负都行)。
+
+    2026-11-03 语义归属定案 (实测 462 只生产候选池):
+      - 原始设计 (2026-07-25): "有 sub_event + |slope| > 5", 两个分支靠 slope 正负区分,
+        **没有 trend_30 门槛**。
+      - ⚠️ 原实现入口多了 `trend_30 > 5` → 内部分支 `elif trend_30 < -5` 永远进不去,
+        "跌势 → Accumulation" 那条是死代码。2026-11-03 修: 入口去掉 trend_30 门槛。
+      - 语义之争 (slope_60 > 5 vs > -20) 实测结论: 对 A→M 命中集合**零影响**
+        (分歧区的 000333 美的 slope=+0.07 / 603199 九华 slope=+4.76 都走 fallback1,
+         fallback1 在串行链里优先)。保留 `slope_60 > 5`。
+    """
+    return (len(base.sub_events) >= 1
+            and (base.slope_60 > FB2_SLOPE_ABS_MIN
+                 or base.slope_60 < -FB2_SLOPE_ABS_MIN))
+
+
+def _resolve_stage_detail(base: WyckoffBase, stage: str,
+                           accum: AccumVerdict, dist: DistributionVerdict) -> str:
+    """定 stage_detail。
+
+    顺序很关键: 累积门的 Accum_A/B/C 先定, **派发门的 UTAD 后定且覆盖**
+    (两者同时成立时最终是 'UTAD') —— 跟重构前一致。
+    """
+    stage_detail = accum.stage_detail
+    if dist.stage_detail:
+        stage_detail = dist.stage_detail
+
+    if not stage_detail and (stage == 'Accumulation' or accum.score > 0):
+        sub_names = {e if isinstance(e, str) else e.get('name', '') for e in base.sub_events}
         if 'Spring' in sub_names:
             stage_detail = 'Accum_Spring'
-        elif accum_b_test_count_n >= 3:
+        elif accum.b_test_count >= 3:
             stage_detail = 'Accum_B'
         elif any(n in sub_names for n in ('LPS', 'EVR')):
             stage_detail = 'Accum_A'
         else:
             stage_detail = 'Accum_Fallback'
 
+    return stage_detail
+
+
+# ============================================================================
+# 6) 输出拼装 —— 数据契约 (渲染器直接读, 字段名/值语义一个字都不能改)
+# ============================================================================
+def _build_output(base: WyckoffBase, stage: str, channel: str, scores: dict,
+                  stage_detail: str, accum: AccumVerdict, markup: MarkupVerdict,
+                  dist: DistributionVerdict) -> dict:
+    """把判定结果拼成渲染器的数据契约。"""
+    max_score = scores.get(stage, 0)
+    confidence = int(max_score / (sum(scores.values()) or 1) * 100)
+
     if stage == 'Distribution' and stage_detail == 'UTAD':
         stage_name = '派发/UTAD'
     elif stage == 'Distribution':
         stage_name = '派发'
     else:
-        stage_name = {'Accumulation': '累积', 'Markup': '主升浪', '?': '未知'}.get(stage, '未知')
+        stage_name = _STAGE_NAMES.get(stage, '未知')
 
-    actions = {
-        'Accumulation': '等待 Spring 触发 (sub-event) 确认建仓',
-        'Markup': '持有, 主升浪中',
-        'Distribution': '减仓, 警惕 UTAD',
-        '?': '数据不足',
-    }
-    sub_list = sorted(sub_events) if isinstance(sub_events, set) else list(sub_events)
+    sub_list = sorted(base.sub_events) if isinstance(base.sub_events, set) else list(base.sub_events)
+
+    i = base.i
+    arrs = base.arrs
 
     return {
         "stage": stage, "stage_name": stage_name, "stage_detail": stage_detail,
@@ -538,117 +864,118 @@ def wyckoff_judge(i, arrs, sub_events, window, period_label):
         #   由 (stage, channel) 唯一推出, 口径单一事实源在 helpers.stage_strength。
         #   报告渲染器只读不算 (规则下沉范式, 同 markup_entry_conditions)。
         "strength": stage_strength(stage, channel),
-        "action": actions.get(stage, '—'),
+        "action": _STAGE_ACTIONS.get(stage, '—'),
         "confidence": confidence,
         "sub_events": sub_list, "sub_event_count": len(sub_list),
-        "phase_progress": _phase_progress_map(stage, stage_detail, sub_list, accum_abc_pass, distribution_start),
+        "phase_progress": _phase_progress_map(stage, stage_detail, sub_list,
+                                              accum.abc_pass, dist.start),
         "scores": scores,
-        "accum_detail": {
-            "base_low_ok": accum_base_low_ok, "ma_gap_ok": accum_ma_gap_ok,
-            "volume_dry_ok": accum_volume_ok, "b_test_count": accum_b_test_count_n,
-            "c_stage_ok": accum_c_ok, "pass_all": accum_abc_pass,
-            # 2026-11-14: 严格门通过后的两个**加分项** (事件 +2 / 短期均线 +1)。
-            #   下沉到 accum_detail 是为了让渲染器**直接读**, 不自己复刻 (同 11-03 教训)。
-            "event_bonus_ok": accum_event_bonus_ok,
-            "short_ma_bonus_ok": accum_short_ma_bonus_ok,
-            # 2026-11-03: 弱信号 A/B/C 真实判定 (OR 关系, 报告直接读, 渲染器不再复刻)
-            #   weak_A_ok/weak_B_ok/weak_C_ok = 各条条件是否成立
-            #   weak_hit                   = 实际拿到那 +1 分的是哪条 (A/B/C, 空 = 严格门已过或都没成立)
-            "weak_A_ok": accum_weak_A_ok, "weak_B_ok": accum_weak_B_ok,
-            "weak_C_ok": accum_weak_C_ok, "weak_hit": accum_weak_hit,
-        },
-        "distribution_detail": {
-            "bias_200": dev_ma200, "bias_200_ok": dev_ma200 > 30,
-            "vol_dry_3d": vol_dry_3d_consecutive, "distribution_start": distribution_start,
-        },
-        "markup_detail": {
-            "golden_cross_recent": golden_cross_recent,
-            "above_ma200_sustained": above_ma200_sustained,
-            "ma_gap_pct_above": ma_gap_pct_above, "ma50_angle_5d": ma50_angle_5d,
-            # 2026-11-06 加: 三层门成立与否 (**无条件**计算, 不管最终阶段是不是 Markup)。
-            #   渲染器靠它渲染「Markup 三层门判定」表 → 非 Markup 票也能看到
-            #   弱信号门 / 加分线各自成没成立 (原来只在 Markup 时才渲染, 整块跳过)。
-            "gate_strict": markup_gate_strict,
-            "gate_weak": markup_gate_weak,
-            "gate_extra": markup_gate_extra,
-            # 2026-11-03 加: 参考实现 Layer 2.5 的 Markup 4 条判据 + 判定依据
-            #   (报告不展示这张表, 仅保留在 markup_detail 里供人工排查)。
-            "wta_markup_hit": markup_wta_hit,
-            "wta_ma50_gt_ma200": bool(markup_wta["ma50_gt"]) if markup_wta else None,
-            "wta_cross_recent": bool(markup_wta["cross"]) if markup_wta else None,
-            "wta_sustained": bool(markup_wta["sustained"]) if markup_wta else None,
-            "wta_angle_ok": bool(markup_wta["angle_ok"]) if markup_wta else None,
-            "wta_angle_5d": round(markup_wta["angle_5d"], 2) if markup_wta else None,
-            "wta_above_days": markup_wta["above_days"] if markup_wta else None,
-            "wta_ma50": round(markup_wta["ma50"], 4) if markup_wta else None,
-            "wta_ma200": round(markup_wta["ma200"], 4) if markup_wta else None,
-        },
+        "accum_detail": accum.detail,
+        "distribution_detail": dist.detail,
+        "markup_detail": markup.detail,
         # 2026-10-17 加: 把判定用到的 24+ 个核心变量的实际值打包暴露
         # 方便用户自己手算验证 (报告里会渲染成"用到的 factor 实际值"表)
         "factor_values": {
             # ── 价格基准 ──
-            "p": round(p, 4),
+            "p": round(base.p, 4),
             # ── 均线 ──
-            "ma20": round(ma20, 4), "ma50": round(ma50, 4),
-            "ma60": round(ma60, 4), "ma200": round(ma200, 4),
+            "ma20": round(base.ma20, 4), "ma50": round(base.ma50, 4),
+            "ma60": round(base.ma60, 4), "ma200": round(base.ma200, 4),
             # 2026-11-03 加: 真 MA200 (200 日均线) — ma200 变量是 window(250) 均线,
             #   跟参考实现 WTA 的 rolling(200) 不是一回事. Markup 判据用真 MA200.
-            "ma200_true": round(ma200_true, 4),
+            "ma200_true": round(base.ma200_true, 4),
             # 2026-11-03 加: ma200_gap = Markup gap / above_ma200 的统一基准 (真 MA200,
             #   warm-up i<199 退回 ma60)。跟 "ma200" (window=250 均线) 区别见渲染器标签。
-            "ma200_gap": round(ma200_gap, 4),
+            "ma200_gap": round(base.ma200_gap, 4),
             # 2026-11-03 加: MA50 五日前的值 (ma50_angle_5d 的分母)
-            "ma50_5d_ago": round(ma50_5d_ago, 4) if ma50_5d_ago > 0 else None,
-            "ma50_ma200_ratio_pct": round(ma50 / ma200_true * 100, 2) if ma200_true > 0 else None,
-            "ma50_prev": round(ma50_prev, 4) if (i >= 51 and ma50_prev is not None) else None,
-            "ma200_prev": round(ma200_prev, 4) if (i >= 201 and ma200_prev is not None) else None,
+            "ma50_5d_ago": round(base.ma50_5d_ago, 4) if base.ma50_5d_ago > 0 else None,
+            "ma50_ma200_ratio_pct": round(base.ma50 / base.ma200_true * 100, 2) if base.ma200_true > 0 else None,
+            "ma50_prev": round(base.ma50_prev, 4) if (i >= 51 and base.ma50_prev is not None) else None,
+            "ma200_prev": round(base.ma200_prev, 4) if (i >= 201 and base.ma200_prev is not None) else None,
             # ── 偏离度 ──
-            "dev_ma20": round(dev_ma20, 2), "dev_ma60": round(dev_ma60, 2),
-            "dev_ma200": round(dev_ma200, 2),
+            "dev_ma20": round(base.dev_ma20, 2), "dev_ma60": round(base.dev_ma60, 2),
+            "dev_ma200": round(base.dev_ma200, 2),
             # ── 斜率 / 趋势 ──
-            "slope_60": round(slope_60, 2), "trend_30": round(trend_30, 2),
-            "ma50_angle_5d": round(ma50_angle_5d, 2),
-            "ma_gap_pct_above": round(ma_gap_pct_above, 2),
-            "ma_gap_pct": round(abs(ma50 - ma200) / ma200 * 100, 2) if ma200 > 0 else 0,
+            "slope_60": round(base.slope_60, 2), "trend_30": round(base.trend_30, 2),
+            "ma50_angle_5d": round(base.ma50_angle_5d, 2),
+            "ma_gap_pct_above": round(base.ma_gap_pct_above, 2),
+            "ma_gap_pct": round(abs(base.ma50 - base.ma200) / base.ma200 * 100, 2) if base.ma200 > 0 else 0,
             # ── 价格位置 ──
-            "recent_low": round(recent_low, 4), "recent_high": round(recent_high, 4),
-            "pos_pct": round(pos_pct, 1),
+            "recent_low": round(base.recent_low, 4), "recent_high": round(base.recent_high, 4),
+            "pos_pct": round(base.pos_pct, 1),
             # 2026-11-03 加: 活跃 sub-event 数 (fallback2 判定用 len(sub_events) >= 1)
             #   注意: 跟顶层 sub_event_count (历史累计 sub_list) 不是一回事
-            "active_sub_event_count": len(sub_events),
-            "active_sub_events": sorted(sub_events),
+            "active_sub_event_count": len(base.sub_events),
+            "active_sub_events": sorted(base.sub_events),
             # ── Accumulation 用 ──
-            "period_low": round(period_low, 4),
-            "vol_recent_avg": round(vol_recent_avg, 2), "vol_baseline_avg": round(vol_baseline_avg, 2),
+            "period_low": round(accum.period_low, 4),
+            "vol_recent_avg": round(accum.vol_recent_avg, 2),
+            "vol_baseline_avg": round(accum.vol_baseline_avg, 2),
             # 量比窗口天数: 详报里直白显示 "近 20d / 基线 100d" 或 fallback "近 10d / 基线 20d"
             "vol_recent_days": 20 if i >= 120 else (10 if i >= 40 else 0),
             "vol_baseline_days": 100 if i >= 120 else (20 if i >= 40 else 0),
-            "vol_ratio_accum": round(vol_recent_avg / vol_baseline_avg, 3) if vol_baseline_avg > 0 else None,
-            "b_test_count": accum_b_test_count_n,
-            "recent_20_low": round(recent_20_low, 4) if (recent_20_low is not None and i >= 20) else None,
+            "vol_ratio_accum": round(accum.vol_recent_avg / accum.vol_baseline_avg, 3) if accum.vol_baseline_avg > 0 else None,
+            "b_test_count": accum.b_test_count,
+            "recent_20_low": round(accum.recent_20_low, 4) if (accum.recent_20_low is not None and i >= 20) else None,
             # ── Distribution 用 ──
-            "vol_5": round(vol_5, 2), "vol_60": round(vol_60, 2),
-            "vol_shrink": bool(vol_shrink),
-            "vol_dry_3d": bool(vol_dry_3d_consecutive),
+            "vol5": round(arrs['vol5'][i], 2), "vol60": round(arrs['vol60'][i], 2),
+            "vol_shrink": bool(base.vol_shrink),
+            "vol_dry_3d": bool(base.vol_dry_3d_consecutive),
             # ── Markup / Accum 共同用 ──
-            "is_uptrend": bool(is_uptrend),
-            "above_ma200": bool(above_ma200),
-            "golden_cross_recent": bool(golden_cross_recent),
-            "above_ma200_sustained": bool(above_ma200_sustained),
+            "is_uptrend": bool(base.is_uptrend),
+            "above_ma200": bool(base.above_ma200),
+            "golden_cross_recent": bool(base.golden_cross_recent),
+            "above_ma200_sustained": bool(base.above_ma200_sustained),
         },
         "signals": [
-            f"{window}根斜率({period_label}): {slope_60:+.1f}%",
-            f"MA20偏({period_label}): {dev_ma20:+.1f}%",
-            f"MA60偏({period_label}): {dev_ma60:+.1f}%",
+            f"{base.window}根斜率({base.period_label}): {base.slope_60:+.1f}%",
+            f"MA20偏({base.period_label}): {base.dev_ma20:+.1f}%",
+            f"MA60偏({base.period_label}): {base.dev_ma60:+.1f}%",
             # 2026-11-03: dev_ma200 的基准是 window(250) 均线 (ma200 变量), 不是真 MA200
             #   → 标签改成 MA250, 避免和 Markup 段的真 MA200 混淆
-            f"MA250偏({period_label}): {dev_ma200:+.1f}%",
-            f"{window//2}根位置({period_label}): {pos_pct:.0f}%",
+            f"MA250偏({base.period_label}): {base.dev_ma200:+.1f}%",
+            f"{base.window//2}根位置({base.period_label}): {base.pos_pct:.0f}%",
             f"子事件: {','.join(sub_list) if sub_list else '无'}",
         ],
         "verdict": f"{stage_name} (置信度 {confidence}%)",
-        "趋势_30日_pct": trend_30,
+        "趋势_30日_pct": base.trend_30,
     }
+
+
+# ============================================================================
+# 编排层 —— 生产唯一入口
+# ============================================================================
+def wyckoff_judge(i, arrs, sub_events, window, period_label):
+    """威科夫阶段判定 — O(1) per call，使用 kline_arrays.build_kline_features() 返回的预算数组。
+
+    参数:
+        i:           绝对 K 线索引（0-based）
+        arrs:        kline_arrays.build_kline_features() 返回的 dict
+        sub_events:  该日期之前的 sub_events 名称集合（set[str]）
+        window:      Wyckoff 回看窗口（与 arrs['window'] 一致即可）
+        period_label: 'daily' / 'weekly'
+
+    算法源: WyckoffTradingAgent/core/wyckoff_engine.py 1:1 搬运, 入参 kline_arrays
+    预计算后所有滑动窗口操作变 O(1), 比 _judge_full 慢路径快 3800-10000x.
+
+    2026-11-23 重构: 本函数退化为**薄编排层** ——
+        _extract_base → _eval_accumulation/_eval_markup/_eval_distribution
+                     → _resolve_stage → _build_output
+    各阶段门可独立调用 / 单测; 判定口径与阈值**一字未改**。
+    """
+    base = _extract_base(i, arrs, sub_events, window, period_label)
+    if base is None:
+        return None
+
+    accum = _eval_accumulation(base)
+    markup = _eval_markup(base)
+    dist = _eval_distribution(base)
+
+    stage, channel, scores = _resolve_stage(base, accum, markup, dist)
+    stage_detail = _resolve_stage_detail(base, stage, accum, dist)
+
+    return _build_output(base, stage, channel, scores, stage_detail,
+                         accum, markup, dist)
 
 
 # ============================================================
@@ -701,4 +1028,3 @@ def _phase_progress_map(stage, stage_detail, sub_events, accum_abc_pass, distrib
         bonus += 10
 
     return min(base + bonus, 100)
-

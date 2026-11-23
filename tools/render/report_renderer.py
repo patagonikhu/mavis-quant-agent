@@ -41,7 +41,7 @@ from tools.analysis.render_data import RenderData
 from tools.factors.wyckoff.helpers import (
     _ma50_reached_ma200, MA50_MA200_TOLERANCE, FB1_TREND30_MIN, MARKUP_ANGLE_MIN,
     ACCUM_MA_GAP_MAX_PCT, ma50_reached_threshold, ma50_long_gap_pct,
-    strength_label, strength_token,
+    strength_label, strength_token, UPTREND_DEV_MA200_MIN,
 )
 
 
@@ -498,12 +498,12 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     #   严格门没过 (pass_all=False) 但仍判 Accumulation 时, 必须显示**实际给分的弱信号路径**,
     #   否则读者看到 AND 门 ❌❌❌ 却判 Accumulation, 会以为报告自相矛盾。
     #   Accumulation 分数的**两个来源** (互斥):
-    #     (1) 主路径弱信号 (stage_factor.py L274-279, 与严格门互斥的 elif 链):
+    #     (1) 主路径弱信号 (stage_factor.py::_eval_accumulation 的 weak_A/B/C_ok, 与严格门互斥的 elif 链):
     #           A: abs(slope_60) < 8 且 25 < pos_pct < 75 且有 Spring/LPS/EVR   → +1
     #           B: pos_pct < 30 且 dev_ma200 < -5 且有 Spring/LPS/EVR           → +1
     #           C: pos_pct < 30 且 dev_ma200 < -5 且 len(sub_events) >= 1        → +1
     #         (三条是 OR: 任一满足即 +1; 但按 elif 顺序只命中第一条)
-    #     (2) fallback2 → Accumulation 分支 (L394-398):
+    #     (2) fallback2 → Accumulation 分支 (stage_factor.py::_resolve_stage 的 fallback2_accum):
     #           有 sub_event 且 slope_60 < -5 且 trend_30 < -5 → stage='Accumulation', scores['Accumulation']=1
     #         (主路径三个分数全 0 时才轮得到; 实测 443 只池里 13 只走这条)
     # ⚠️ 2026-11-08 改 (用户要求):
@@ -656,13 +656,13 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     rows.append(f"| MA50/MA200 金叉 | 近 10 {_u}内任一天『ma50_prev ≤ ma200_prev AND ma50 > ma200』| `遍历 j ∈ [i-9..i] (10 对), 命中 = True; 当前对: ma50_prev={ma50_prev:.2f} ≤ ma200_prev={ma200_prev:.2f} AND ma50={ma50:.2f} > MA200={ma200_true:.2f} → {gc_result}` (注: 当前对可能 False, 但近 10 {_u}内可能 True) | {_yn(markup_d.get('golden_cross_recent', False))} |")
     # 持续 MA200 上方
     # ⚠️ 2026-11-03 修 BUG: 说明文字写 "近 5 日 close > ma_long*0.98 全满足",
-    #   但 stage_factor.py L195-199 实际判的是
+    #   但 stage_factor.py::_extract_base 的 above_ma200_sustained 实际判的是
     #   `all(arrs['ma50'][j] > arrs['ma200'][j] for j in 最近5日)` —— **MA50 vs 真 MA200**,
     #   不是 close 也不是 ma_long(=MA60)。说明文字跟代码对不上。
     rows.append(f"| 持续 MA200 上方 | 近 5 {_u} MA50 均 > 真 MA200 | `above_ma200_sustained={markup_d.get('above_ma200_sustained', '—')} (MA50 > MA200, 连续 5 {_u})` | {_yn(markup_d.get('above_ma200_sustained', False))} |")
     # MA gap > 0.5%
     # ⚠️ 2026-11-03 修 BUG: 原来展示 (MA50-MA200)/MA200 并用它判满足与否,
-    #   但 stage_factor.py L288 实际判定用的是 **ma_gap_pct_above = (p - ma200)/ma200**
+    #   但 stage_factor.py::_extract_base 的 ma_gap_pct_above 实际判定用的是 **(p - ma200_gap)/ma200_gap**
     #   (价格在 MA200 上方的偏离), 两个是不同的量。
     #   实测 301109 乔锋智能: (MA50-MA200)/MA200 = -10.38% (不满足),
     #   但 (p-ma200)/ma200 = -1.51% 也不满足 → 两边一致; 而 300864 南大环境等票
@@ -754,8 +754,11 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     _c_sus = f"`above_ma200_sustained`={_ams} (近5{_u} MA50 均 > 真MA200)"
     _c_gap = (f"`ma_gap_pct_above`=({_p_now:.2f}-{ma200_gap:.2f})/{ma200_gap:.2f}×100"
               f"={_gap:.2f}% (>0.5%)")
+    # ⚠️ 阈值走 helpers.UPTREND_DEV_MA200_MIN (跟生产侧 stage_factor.py 共用同一个常量),
+    #   别在这里写死字面量 —— 写死就会出现「报告写的门槛跟代码实际用的不是同一个」。
     _c_up = (f"`is_uptrend`={_up} (slope_60={_s60:+.2f} (>0) 且 "
-             f"dev_ma200=({_p_now:.2f}/MA250 {_ma250:.2f}-1)×100={_dm200:+.2f}% (>-10) 且 "
+             f"dev_ma200=({_p_now:.2f}/MA250 {_ma250:.2f}-1)×100={_dm200:+.2f}% "
+             f"(>{UPTREND_DEV_MA200_MIN:g}) 且 "
              f"trend_30={_t30:+.2f} (>-15))")
     _c_am200 = f"`above_ma200`={_am200} (价格 {_p_now:.2f} > 真MA200 {ma200_gap:.2f})"
     _c_d20 = f"`dev_ma20`=({_p_now:.2f}/{_ma20:.2f}-1)×100={_d20:+.2f}% (>5%)"
@@ -815,7 +818,7 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     _ma50_ma200_ok = _ma50_reached_ma200(ma50, ma200)
     # 60 日斜率 — 3 步展开
     rows.append(f"| 60 {_u}斜率向上 | slope_60 > 0 | `(p/closes[i-60]-1)*100 = ({p:.2f}/{c_i_60:.2f}-1)*100 = {(p/c_i_60-1)*100:+.2f}%` | {_yn(slope_60 > 0)} |")
-    # MA250 偏离 — fallback1 代码用的就是 window(250) 均线 (stage_factor.py L152),
+    # MA250 偏离 — fallback1 代码用的就是 window(250) 均线 (stage_factor.py::_extract_base 的 ma200),
     #   不是真 MA200 → 标签必须写 MA250, 否则跟 Markup 段的真 MA200 混淆。
     rows.append(f"| MA250 偏离不深 | dev_ma200 > -15% | `(p/ma250-1)*100 = ({p:.2f}/{ma200:.2f}-1)*100 = {dev_ma200:+.2f}%` | {_yn(dev_ma200 > -15)} |")
     # MA50 接近 MA250 — 阈值必须用 MA50_MA200_TOLERANCE (代码实际用的值),
@@ -904,10 +907,12 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     bias_200_val = fv.get("dev_ma200", 0)
     rows.append(f"| bias_200 偏离 (MA250) | bias_200 > 30% (强) / > 15% (弱) | `(p/ma250-1)*100 = {bias_200_val:+.2f}%` | {_yn(dist_d.get('bias_200_ok', False))} |")
     # 3 日连续缩量
-    vol_5 = fv.get("vol_5", 0)
-    vol_60 = fv.get("vol_60", 0)
-    vol_shrink = vol_5 < vol_60 * 0.5
-    rows.append(f"| 3 {_u}连续缩量 | 3{_u} 均量 < 60{_u} × 0.5 | `vol_5={vol_5:.0f} vs vol_60 × 0.5 = {vol_60*0.5:.0f} → {vol_shrink}` | {_yn(dist_d.get('vol_dry_3d', False))} |")
+    # ⚠️ 2026-11-23 键名对齐: factor_values 的两个量能键 → vol5 / vol60
+    #   (命名规范禁「小写+下划线+数字」后缀; stage_factor.py 重构后这行进了新增行, 被 lint 拦下)
+    vol5 = fv.get("vol5", 0)
+    vol60 = fv.get("vol60", 0)
+    vol_shrink = vol5 < vol60 * 0.5
+    rows.append(f"| 3 {_u}连续缩量 | 3{_u} 均量 < 60{_u} × 0.5 | `vol5={vol5:.0f} vs vol60 × 0.5 = {vol60*0.5:.0f} → {vol_shrink}` | {_yn(dist_d.get('vol_dry_3d', False))} |")
     # 派发起点
     dist_start = bias_200_val > 30 and vol_shrink
     rows.append(f"| 派发起点 | bias_200>30% AND vol_dry_3d | `{bias_200_val:+.2f}% > 30 AND {vol_shrink} → {dist_start}` | {_yn(dist_d.get('distribution_start', False))} |")

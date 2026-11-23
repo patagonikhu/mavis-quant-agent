@@ -239,10 +239,32 @@
 
 ## 3. 3 大阶段判定 (Stage Factor)
 
+### 3.0 代码结构 (2026-11-23 重构)
+
+`stage_factor.py::wyckoff_judge` 已拆成 6 个可独立调用 / 单测的部件
+(`wyckoff_judge` 只是薄编排层):
+
+| 部件 | 职责 | 返回 |
+|---|---|---|
+| `_extract_base()` | 一次算完的共享基础量 | `WyckoffBase` |
+| `_eval_accumulation()` | 累积门 + 打分 + detail | `AccumVerdict` |
+| `_eval_markup()` | 主升浪三层门 + 打分 + detail | `MarkupVerdict` |
+| `_eval_distribution()` | 派发门 + 打分 + detail | `DistributionVerdict` |
+| `_resolve_stage()` | 取 max + fallback 链 | `(stage, channel, scores)` |
+| `_build_output()` | 渲染器数据契约拼装 | `dict` |
+
+改判定口径后的等价性验证:
+```bash
+bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --out /tmp/base_before.json
+# ... 改代码 ...
+bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --out /tmp/base_after.json
+bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --compare /tmp/base_before.json /tmp/base_after.json
+```
+
 ### 3.1 评分系统
 
 ```python
-# tools/factors/wyckoff/stage_factor.py:209-216
+# tools/factors/wyckoff/stage_factor.py::_resolve_stage (scores 字典)
 score_map = {
     "Accumulation": 0.6,
     "Markup":       1.0,
@@ -257,7 +279,7 @@ score_map = {
 **触发条件** (3 条件全满足 → 基础分 +3):
 
 ```python
-# stage_factor.py:218-256
+# stage_factor.py::_eval_accumulation
 ```
 
 | 子条件 | 条件 | 加分 |
@@ -295,7 +317,9 @@ score_map = {
 ### 3.5 阶段判定 (主循环)
 
 ```python
-# stage_factor.py:159-197
+# stage_factor.py (2026-11-23 重构后: _extract_base → _eval_accumulation/_eval_markup/
+#   _eval_distribution → _resolve_stage → _build_output;
+#   下面这段是**历史** _judge_full 慢路径伪码, 已于 2026-10-16 删除)
 def _judge_full(self, ...):
     # 1. 取最后 250 根 K 线
     c = closes[-window:]
