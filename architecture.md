@@ -41,7 +41,7 @@ L3 Render  →  tools/render/                     # 报告渲染
 
 ## 3. 4 条硬约束 (违反则 `/t-guardrail` FAIL)
 
-1. **业务层 0 网络** — `tools/analysis/` + `tools/render/` + `tools/factors/` + `tools/batch/`(除 `sync.py` / `guardrail.py` / `_test_speed.py`) 禁止 `import requests/tushare/urllib/duckdb-socket` 实际调用
+1. **业务层 0 网络** — `tools/analysis/` + `tools/render/` + `tools/factors/` + `tools/batch/`(除 `sync.py` / `guardrail.py`) 禁止 `import requests/tushare/urllib/duckdb-socket` 实际调用
 2. **业务层走 DataStore** — 禁止 `pd.read_parquet` / `duckdb.execute('read_parquet...')` / `sqlite3.connect('data/...')` (signal_cache 业务 sqlite 除外)
 3. **新 factor 走纯函数** — 通用 factor 必须 `def compute_xxx(...)`, 禁止 `class XxxFactor(Strategy)`
 4. **报告 7 section 单一真源** — 在 `tools/render/report_schema.py` 改, 不在 batch/*.py 拼 markdown

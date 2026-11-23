@@ -60,7 +60,6 @@ def test_tolerance_takes_effect_at_call_time():
     "tools/factors/wyckoff/detectors/markup_entry.py",
     "tools/factors/wyckoff/helpers.py",
     "tools/render/report_renderer.py",
-    "tools/batch/_eval_addline_only.py",
 ])
 def test_no_hardcoded_tolerance_in_judgment_paths(rel):
     """判定/阈值路径里不许出现写死的容差或写死的乘法"""

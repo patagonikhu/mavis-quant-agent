@@ -909,6 +909,12 @@ def main():
             lines.append("")
 
     out_path = Path(args.output)
+    # ⚠️ 2026-11-23 修 BUG (flag 失效): 原来 `args.no_write_md` → `args.write_md = False`
+    #   的转换在**写盘之后** (原 L919-922), 导致 --no-write-md 完全不生效 ——
+    #   试验扫描照常写生产 md (跟 handbook「阈值试验会污染生产档案目录」同一类事故).
+    #   现在转换提到写盘之前, --no-write-md 真正只读.
+    if args.no_write_md:
+        args.write_md = False
     if args.write_md:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text("\n".join(lines), encoding="utf-8")
@@ -918,8 +924,6 @@ def main():
 
     if args.no_full_report:
         args.full_report = False
-    if args.no_write_md:
-        args.write_md = False
 
     if args.refresh and args.full_report:
         tasks: list = []

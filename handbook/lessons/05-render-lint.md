@@ -257,7 +257,7 @@ Type: rule
 - **`--include-blowout` flag 直接删掉** (2026-11-06) —— 批量跑永久只含持仓+自选,
   没有开关能把候选池拉回批量详报; 要深挖就单只 `/t-analyze <code>`
   (教训: "默认排除 + 一个开关能打开" 迟早被打开, 与其加开关不如把开关删了)
-- `_verify_weekly_period.LINT_SUBS` 去掉 blowout (目录已废弃)
+- 周线口径校验脚本的 `LINT_SUBS` 曾去掉 blowout (目录已废弃; 该脚本已于 2026-11-23 删除)
 - 显式 `--output-subdir` (如 wyckoff-a2m) 仍然落 md —— 那是用户显式要求的目录
 
 **apply when:** 任何 watchlist 分段。**先问这段是"要长期跟踪的"还是"一次性筛的"** ——
@@ -415,7 +415,7 @@ Type: rule
 |---|---|---|
 | `_section_factor_history(lookback=)` | `tools/batch/factor_5y.py:116` | `unexpected keyword argument 'lookback'` |
 | `_section_factor_history(lookback=)` | `tools/render/factor_history_only.py:35` | 同上 |
-| `_process_one(lookback=)` | `tools/batch/_eval_a2m_hits.py:51` | `takes 2 positional arguments but 3 were given` |
+| `_process_one(lookback=)` | `tools/batch/_eval_a2m_hits.py:51` (该脚本已于 2026-11-23 删除) | `takes 2 positional arguments but 3 were given` |
 
 **为什么 AST 看不出来:** AST 扫描只统计**参数在函数体内部**有没有被 Load。
 外部调用方传了 `lookback=1250` 而函数体忽略它 —— 函数体视角看是「冗余」, 调用方视角看是「在传值」。

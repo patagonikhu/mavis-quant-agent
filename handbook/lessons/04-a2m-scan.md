@@ -736,6 +736,38 @@ std_stale = sorted(c for c in existing
 
 ---
 
+### ⚠️ `--no-write-md` flag 失效: 转换在写盘之后 (2026-11-23 修)
+
+**症状**: 传 `--no-write-md` 跑只读对比扫描, 生产 `docs/wyckoff-a2m.md` **照常被重写**
+(mtime 变了), 但终端还打印「📄 落盘: ...」。
+
+**根因** (顺序错): `args.no_write_md` → `args.write_md = False` 的转换在**写盘之后**:
+```
+out_path = Path(args.output)
+if args.write_md:          # ← 这里读的是还没被转换的 True
+    out_path.write_text(...)
+...
+if args.no_write_md:       # ← 转换写晚了, 上面已经落盘了
+    args.write_md = False
+```
+跟「`--no-full-report` 短路点在 md 落盘之后」是**同一类顺序问题** —— flag 声明了,
+但生效时机晚于它想拦截的动作。
+
+**修法**: 转换提到写盘之前 (`args.no_write_md` → `args.write_md = False` 移到
+`if args.write_md:` 上面)。`--no-full-report` 同理 (它现在也在写盘之后, 但影响的是
+详报生成, 不污染 md, 保持现状)。
+
+**⛔ 通用教训**:
+- **只读 flag 必须在产生副作用之前短路** —— 否则「试验只读」是假的, 会静默污染生产产物。
+- **改 flag 逻辑后要实测验证**: 跑一次 `--no-write-md`, 确认 (a) 目标文件不存在,
+  (b) 生产 md 的 mtime 没变。**光看终端输出不够** (原来终端还会打印「📄 落盘」暴露了问题,
+  但如果打印语句也一起改就会蒙过去)。
+
+**相关代码:**
+- `tools/batch/wyckoff_a2m_scan.py` (md 落盘段)
+
+---
+
 ### ⚠️ 退市票混进 A→M 命中集: 「最后一根 K 线」不等于「现在的票」 (2026-11-18)
 
 **事故**: 2026-11-18 跑 `/t-wyckoff-a2m`, 命中集里出现一只**代码当名字**的票

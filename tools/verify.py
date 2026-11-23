@@ -47,26 +47,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # 批量 import 检查: 这些脚本曾因上游删函数集体 ImportError (2026-11-09)
+# ⚠️ 2026-11-23: 一次性 eval/check/verify 脚本已批量删除 (调参结论已沉淀进 handbook/lessons/)。
+#   清单只登记**常驻**脚本 —— 删文件必须同步删这里, 否则 verify 直接红。
+#   ⚠️ 新增常驻脚本时记得登记到这里 (否则集体 ImportError 防御失效)。
 IMPORT_CHECK_MODULES = [
-    "tools.batch._check_markup_entry_refactor",
-    "tools.batch._eval_a2m_hits",
-    "tools.batch._eval_accum_ma_gap",
-    "tools.batch._eval_addline_only",
-    "tools.batch._eval_channel_dist",
-    "tools.batch._eval_fallback2",
-    "tools.batch._eval_fb1_trend30",
-    "tools.batch._eval_fb1_trend30_acc",
-    "tools.batch._eval_fb2_timeliness",
-    "tools.batch._eval_improvements",
-    "tools.batch._eval_infer_stage",
-    "tools.batch._eval_markup_accuracy",
-    "tools.batch._eval_markup_share",
-    "tools.batch._eval_stage_conflict",
-    "tools.batch._eval_stage_dist",
-    "tools.batch._eval_wta_influence",
-    "tools.batch._eval_wta_vs_main",
-    "tools.batch._verify_fb_channel_ast",
-    "tools.batch._verify_strength",
 ]
 
 # 命名规范 5 项 grep (handbook/naming-convention.md)
