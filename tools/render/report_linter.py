@@ -479,9 +479,9 @@ def lint_finance_section(content: str) -> list[str]:
     期望格式 (2026-11-02 起, fwd_pe 列已删; 2026-11-04 起 EPS 一致预期已删):
         ## 财务数据
         ### 最近 4 季财务 + Magic 公式 (20260630)
-        | 季 | 营收 yoy | 净利 yoy | 毛利率 | ROE | 营收 (亿) | 净利 (亿) | EBIT (亿) | ROC 资本回报率 | EY 收益率 | 总市值 (亿) | 净负债 (亿) | EV (亿) | 投入资本 (亿) | PE |  (15 列)
-        | --- | ... |  (15 个 ---)
-        | 20260630 | or_yoy | np_yoy | gm | roe | rev_yi | np_yi | ebit_yi | roc | ey | mc | nd | ev | capital | pe |  (4 季行)
+        | 季 | 营收 yoy | 净利 yoy | 毛利率 | ROE | 营收 (亿) | 净利 (亿) | 扣非 (亿) | 扣非 yoy | EBIT (亿) | ROC 资本回报率 | EY 收益率 | 总市值 (亿) | 净负债 (亿) | EV (亿) | 投入资本 (亿) | PE |  (17 列, 2026-11-23 加扣非 2 列)
+        | --- | ... |  (17 个 ---)
+        | 20260630 | or_yoy | np_yoy | gm | roe | rev_yi | np_yi | dedt_yi | dedt_yoy | ebit_yi | roc | ey | mc | nd | ev | capital | pe |  (4 季行)
 
     ⚠️ 2026-10-30 改: 旧版检查找独立的 "**💎 Magic**" 行 + "**核心指标**" 行 (12 列格式),
        但 v6.2.8 起 Magic 数据和 ROC/EY 已并进每个季度行 (16 列), 没有独立行了.
@@ -504,7 +504,7 @@ def lint_finance_section(content: str) -> list[str]:
     # 3. 4 季财务 + Magic 大表 必填 (12 列)
     # 2026-11-04 删: EPS 一致预期 必填检查 (整档已删)
     expected_cols = ["营收 yoy", "净利 yoy", "毛利率", "ROE",
-                     "营收 (亿)", "净利 (亿)", "EBIT (亿)",
+                     "营收 (亿)", "净利 (亿)", "扣非 (亿)", "扣非 yoy", "EBIT (亿)",
                      "总市值 (亿)", "净负债 (亿)", "EV (亿)", "投入资本 (亿)"]
 
     # 找大表 (12 列, 12 个 --- 的表头)

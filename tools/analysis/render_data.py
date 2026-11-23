@@ -171,7 +171,7 @@ class RenderData:
     analysis: Optional[dict] = None  # v5.10.26+: 替代 signals_5method, AnalysisEngine 输出 dict
 
     # ===== 季度财务 (最近 2 季, 营收/净利/毛利率/ROE/EBIT) — render 用 =====
-    quarterly_finance: list[dict] = field(default_factory=list)  # [{quarter, or_yoy, np_yoy, gm, roe, ebit_yi, revenue_yi, netprofit_yi}, ...]
+    quarterly_finance: list[dict] = field(default_factory=list)  # [{quarter, or_yoy, np_yoy, gm, roe, ebit_yi, revenue_yi, netprofit_yi, np_dedt_yi, np_dedt_yoy}, ...]
 
     # 因子历史缓存 — 计算一次后由 render/_section_factor_history 复用，避免重复 analyze_history
     factor_history_rows: Optional[list] = field(default=None, repr=False)

@@ -545,7 +545,11 @@ class FinanceStrategy:
         _empty = {"quarterly": [], "score": 0.0, "signals": [], "summary": ""}
 
         try:
-            financials = DataStore.get_financials(ctx.code, lookback_quarters=4)
+            # 2026-11-23 加: 取 8 季 (原来 4 季) —— 4 季窗口只够显示,
+            #   **算扣非同比需要去年同期同期的 YTD 累计扣非** (多 4 期才够)。
+            #   ⚠️ 下方循环 / end_dates 仍只用 financials[-4:], 显示口径不变;
+            #   compute_magic_one_day 也仍传 financials[-4:] (TTM 口径不能变)。
+            financials = DataStore.get_financials(ctx.code, lookback_quarters=8)
         except Exception:
             return _empty
         if not financials:
@@ -587,6 +591,18 @@ class FinanceStrategy:
         # 2026-11-02 删: eps_table + PEG/DCF 计算 (整档已删 — PEG 是假指标)
 
         quarterly = []
+        # 2026-11-23 加: 扣非归母净利 (YTD 累计) 索引 —— end_date → 累计扣非 (亿)
+        #   profit_dedt = tushare financials 的扣非归母净利 (元, YTD 累计口径)
+        #   扣非 = 归母净利 − 非经常性损益 (剔政府补助/资产处置/理财收益/税收返还等一次性损益)
+        #   → 比归母净利更能反映**主业真实盈利能力**
+        #   (例: 顺丰 002352 前三季归母 -1.12% 但扣非 +10.78% —— 去年有 5.9 亿处置收益垫基数)
+        _dedt_by_end: dict[str, float] = {}
+        for _r in financials:
+            _de = str(_r.get("end_date", ""))[:8]
+            _dv = _r.get("profit_dedt")
+            if len(_de) == 8 and _dv:
+                _dedt_by_end[_de] = float(_dv) / 1e8
+
         for r in reversed(financials[-4:]):
             q_str = str(r.get("end_date", ""))
 
@@ -642,6 +658,19 @@ class FinanceStrategy:
             ytd_factor = {"03-31": 4.0, "06-30": 2.0, "09-30": 4.0/3.0, "12-31": 1.0}.get(_mmdd, 1.0)
             annualized_np_yi = np_yi * ytd_factor if np_yi else 0.0
 
+            # 2026-11-23 加: 扣非归母净利 (YTD 累计, 亿) + 累计同比
+            _dedt_raw = r.get("profit_dedt")
+            np_dedt_yi = round(float(_dedt_raw) / 1e8, 2) if _dedt_raw else None
+            # 累计同比 = (本期 YTD 扣非 − 去年同期 YTD 扣非) / 去年同期
+            #   去年同期行拿不到 (财报没落盘/票上市晚) → None, 渲染成「—」
+            _prev_dedt_yi = None
+            if len(q_str) >= 8 and q_str[:4].isdigit():
+                _prev_dedt_yi = _dedt_by_end.get(f"{int(q_str[:4]) - 1}{q_str[4:8]}")
+            np_dedt_yoy = (
+                round((np_dedt_yi - _prev_dedt_yi) / _prev_dedt_yi * 100, 1)
+                if (np_dedt_yi is not None and _prev_dedt_yi) else None
+            )
+
             quarterly.append({
                 "quarter":      q_str[:10],
                 "or_yoy":       float(r.get("or_yoy") or 0),
@@ -651,6 +680,9 @@ class FinanceStrategy:
                 "ebit_yi":      ebit_yi,
                 "revenue_yi":   rev_yi,
                 "netprofit_yi": np_yi,
+                # 2026-11-23 加: 扣非归母净利 (YTD 累计, 亿) + 累计同比
+                "np_dedt_yi":   np_dedt_yi,
+                "np_dedt_yoy":  np_dedt_yoy,
                 # 2026-09-10 修 4 季大表市值 bug: 用季末市值, 不用今日市值
                 "mc_yi":        q_mc_yi,
                 "netdebt_yi":   magic.get("netdebt_yi") or 0.0,
@@ -671,7 +703,9 @@ class FinanceStrategy:
         if financials and market_cap_wan > 0:
             try:
                 # 2026-09-09 修: 传完整 financials, 让 _ttm_ebit 找 12-31 全年 (与全市场排名口径一致)
-                latest_magic = compute_magic_one_day(financials, market_cap_wan) or {}
+                # ⚠️ 2026-11-23: financials 现在取 8 季 (为了算扣非同比),
+                #   但 TTM 口径必须跟原来 (4 季) 完全一致 → 显式切回 financials[-4:]
+                latest_magic = compute_magic_one_day(financials[-4:], market_cap_wan) or {}
             except Exception:
                 pass
 

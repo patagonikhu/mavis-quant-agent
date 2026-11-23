@@ -94,11 +94,14 @@ def _section_quarterly_table(data: RenderData) -> str:
                     period_label = latest_q
 
     cols1 = ["季", "营收 yoy", "净利 yoy", "毛利率", "ROE", "营收 (亿)", "净利 (亿)",
+             "扣非 (亿)", "扣非 yoy",
              "EBIT (亿)", "ROC 资本回报率", "EY 收益率", "总市值 (亿)", "净负债 (亿)", "EV (亿)", "投入资本 (亿)",
              "PE"]
-    sep1 = ["---"] * 15
+    sep1 = ["---"] * 17
     rows = [f"### 最近 4 季财务 + Magic 公式 ({period_label if has_val else 'TTM'})", "",
-            "**4 季财务 + Magic 估值 (营收/净利 yoy=单季同比; 营收/净利 (亿)=YTD 累计; Magic=TTM 单期; PE=季末市值/YTD净利年化 (Q1×4 / Q2×2 / Q3×4/3 / Q4×1)):**", "",
+            "**4 季财务 + Magic 估值 (营收/净利/扣非 yoy = 累计同比; 营收/净利/扣非 (亿) = YTD 累计; "
+            "扣非 = 归母净利 − 非经常性损益 (剔政府补助/资产处置/理财收益等一次性损益, 更贴近主业真实盈利); "
+            "Magic=TTM 单期; PE=季末市值/YTD净利年化 (Q1×4 / Q2×2 / Q3×4/3 / Q4×1)):**", "",
             "| " + " | ".join(cols1) + " |",
             "| " + " | ".join(sep1) + " |"]
 
@@ -111,6 +114,11 @@ def _section_quarterly_table(data: RenderData) -> str:
         ey_s  = f"{ey_q:.2f}%" if ey_q is not None else "—"
         pe_q = r.get('static_pe')
         pe_s = f"{pe_q:.1f}" if pe_q is not None else "—"
+        # 2026-11-23 加: 扣非归母净利 (YTD 累计) + 累计同比 (去年同期行缺失 → 「—」)
+        dedt_q = r.get('np_dedt_yi')
+        dedt_s = f"{dedt_q:.2f}" if dedt_q is not None else "—"
+        dedt_yoy_q = r.get('np_dedt_yoy')
+        dedt_yoy_s = f"{dedt_yoy_q:+.1f}%" if dedt_yoy_q is not None else "—"
         rows.append(
             f"| {r['quarter']} "
             f"| {r['or_yoy']:+.1f}% "
@@ -119,6 +127,8 @@ def _section_quarterly_table(data: RenderData) -> str:
             f"| {r['roe']:.1f}% "
             f"| {r['revenue_yi']:.1f} "
             f"| {r['netprofit_yi']:.2f} "
+            f"| {dedt_s} "
+            f"| {dedt_yoy_s} "
             f"| {r.get('ebit_yi') or 0:.2f} "
             f"| {roc_s} "
             f"| {ey_s} "
