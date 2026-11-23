@@ -744,3 +744,25 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --compare /
 弱信号 elif 链只记第一条 / channel "+" 拼接 / fallback 写回 scores / 平局取 Accumulation。
 
 **apply when:** 改 stage_factor.py、调威科夫阈值、改渲染器的威科夫段 —— 先跑快照对比再下结论。
+
+---
+
+### 追加实测: dev_ma200 门槛 -15 在**生产 A→M 扫描**层面的效果 (2026-11-23, 数据 20261123)
+
+刷新 `docs/` 后拿到的**端到端**结论 (不是 3406 只池的中间口径):
+
+| 项 | 结果 |
+|---|---|
+| 命中集变化 | **601689 拓普集团掉出** (转留档 ⚠️) / **600619 海立股份进来** (当日) |
+| 命中总数 | **仍是 9** (strict 4 / loose 5) —— 一进一出, **总数不变** |
+| 持仓 14 只 + blowout 3 只 | 判定**未变** (只有报告展示文本随门槛变) |
+| 刷新前后 md 差异 | 55 份有变化: 53 份**仅展示文本** (vol5 标签 / -15 门槛), 2 份**判定相关** (就是上面那两只) |
+
+⚠️ **又一个「阈值放宽 ≠ 多抓票」的实例**, 跟第 21 条 (MA 容差) 同源:
+放宽 dev_ma200 → 更多票 is_uptrend 翻 True → 提前进 M → 40 根窗口 M 占比涨 →
+**V13 的「M 占比 < 10%」反过来踢掉** → 总数不变, 只是换人。
+→ **命中集非单调, 改阈值必须实测扫描比对, 不能推断。**
+
+**apply when:** 动 `UPTREND_DEV_MA200_MIN` / `MA50_MA200_TOLERANCE` / `FB1_TREND30_MIN` /
+`MARKUP_ANGLE_MIN` 任何一个之后, 必须跑 `python -m tools.batch.wyckoff_a2m_scan` 比对**命中集**
+(不只是命中数), 并刷新 `docs/` (否则报告里的门槛文本与生产口径不一致)。
