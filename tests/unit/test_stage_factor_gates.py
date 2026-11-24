@@ -75,7 +75,7 @@ def _base(arrs=None, i=200, sub_events=None, **over):
         ma50_prev=10.0, ma200_prev=11.0, ma50_5d_ago=10.0,
         dev_ma20=0.0, dev_ma60=0.0, dev_ma200=0.0,
         slope_60=0.0, trend_30=0.0,
-        rally_60=0.0, rally_30=0.0,
+        rally_60=0.0, rally_30=0.0, start_min_pct=5.0,
         ma50_angle_5d=0.0, ma_gap_pct_above=0.0, is_uptrend=False,
         recent_low=8.0, recent_high=12.0, pos_pct=50.0,
         golden_cross_recent=False, above_ma200=False, above_ma200_sustained=False,
@@ -394,6 +394,30 @@ def test_weak_A_still_fires_when_still_at_bottom():
     stage, channel, _ = _resolve_stage(b, a, m, d)
     assert stage == 'Accumulation'
     assert channel == 'main_weak_A'
+
+
+def test_start_min_pct_is_configurable_per_instrument_type():
+    """2026-11-24: 「已启动」门槛按标的类型分档 —— ETF 用更小的门槛 (低波品种)。
+
+    同一个 rally 值, 个股门槛 (5%) 下不启动, ETF 门槛 (2.5%) 下启动。
+    门槛通过 wyckoff_judge(start_min_pct=...) 传进来, 存在 base.start_min_pct。
+    """
+    from tools.factors.wyckoff.helpers import RALLY_START_MIN_PCT, RALLY_START_MIN_PCT_ETF
+    from tools.factors.wyckoff.stage_factor import _extract_base
+    arrs = _mk_arrs(n=260)
+    arrs['rally_60'] = [4.0] * 260
+    arrs['rally_30'] = [4.0] * 260
+    arrs['ma_window'] = [10.0] * 260
+
+    # 个股门槛 5% → rally 4.0 不达标 → is_uptrend 不成立
+    b_stock = _extract_base(200, arrs, set(), 250, 'daily', RALLY_START_MIN_PCT)
+    assert b_stock.start_min_pct == 5.0
+    assert b_stock.is_uptrend is False
+
+    # ETF 门槛 2.5% → rally 4.0 达标 → is_uptrend 成立
+    b_etf = _extract_base(200, arrs, set(), 250, 'daily', RALLY_START_MIN_PCT_ETF)
+    assert b_etf.start_min_pct == 2.5
+    assert b_etf.is_uptrend is True
 
 
 def test_resolve_stage_unknown_when_nothing_matches():

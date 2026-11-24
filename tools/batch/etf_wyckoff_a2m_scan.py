@@ -203,6 +203,7 @@ def _process_one(ts_code: str, rows: list[dict]) -> dict | None:
     from tools.factors.wyckoff.stage_factor import wyckoff_judge
     from tools.factors.wyckoff.detectors.sub_event_scanner import scan_sub_events
     from tools.factors.kline_arrays import build_kline_features
+    from tools.factors.wyckoff.helpers import RALLY_START_MIN_PCT_ETF
 
     # ① arrs 预算 1 次 (O(N))
     arrs = build_kline_features(closes, highs, lows, vols, window=window)
@@ -224,8 +225,11 @@ def _process_one(ts_code: str, rows: list[dict]) -> dict | None:
     for k in range(N_TAIL):
         i = n - N_TAIL + k
         sub_set = {e["name"] for e in sub_events_all if e["idx"] <= i}
+        # 2026-11-24: ETF 用更小的「已启动」门槛 (低波品种 rally 分布整体左移,
+        #   同一门槛对 ETF 严到几乎不可能启动 → 详见 helpers.RALLY_START_MIN_PCT_ETF)
         out = wyckoff_judge(i, arrs, sub_set,
-                            window=arrs["window"], period_label="daily")
+                            window=arrs["window"], period_label="daily",
+                            start_min_pct=RALLY_START_MIN_PCT_ETF)
         stages.append((out or {}).get("stage", "?"))
         closes_tail.append(closes[i])
         dates_tail.append(dates_[i])

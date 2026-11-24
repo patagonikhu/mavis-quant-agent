@@ -250,6 +250,9 @@ class WyckoffBase:
     #   恒 >= 0, 表达不了「跌」→ 只能用于 fallback2 的**上涨**分支
     rally_60: float
     rally_30: float
+    # 「已启动」门槛 (rally_60 / rally_30 的比较阈值) —— 随标的类型不同:
+    #   个股 RALLY_START_MIN_PCT (5%) / ETF RALLY_START_MIN_PCT_ETF (2.5%)
+    start_min_pct: float
     ma50_angle_5d: float
     ma_gap_pct_above: float
     is_uptrend: bool
@@ -306,7 +309,8 @@ class DistributionVerdict:
 # ============================================================================
 # 1) 基础量提取 —— 三个阶段门共享, 只算一次
 # ============================================================================
-def _extract_base(i, arrs, sub_events, window, period_label) -> Optional[WyckoffBase]:
+def _extract_base(i, arrs, sub_events, window, period_label,
+                  start_min_pct: float = RALLY_START_MIN_PCT) -> Optional[WyckoffBase]:
     """把判定要用的基础量一次算齐。
 
     返回 None = 该 bar 不参与判定 (越界)。
@@ -436,8 +440,8 @@ def _extract_base(i, arrs, sub_events, window, period_label) -> Optional[Wyckoff
     #      原来的 `slope_60 > 0` (= 比 60 天前高) 在 rally 口径下的对应物是
     #      「已从 60 日低点启动超 RALLY_START_MIN_PCT%」—— 同一个语义, 同一份常量。
     is_uptrend = (
-        rally_60 > RALLY_START_MIN_PCT
-        and rally_30 > RALLY_START_MIN_PCT
+        rally_60 > start_min_pct
+        and rally_30 > start_min_pct
         and dev_ma200 > UPTREND_DEV_MA200_MIN
     )
 
@@ -448,7 +452,7 @@ def _extract_base(i, arrs, sub_events, window, period_label) -> Optional[Wyckoff
         ma50_prev=ma50_prev, ma200_prev=ma200_prev, ma50_5d_ago=ma50_5d_ago,
         dev_ma20=dev_ma20, dev_ma60=dev_ma60, dev_ma200=dev_ma200,
         slope_60=slope_60, trend_30=trend_30,
-        rally_60=rally_60, rally_30=rally_30,
+        rally_60=rally_60, rally_30=rally_30, start_min_pct=start_min_pct,
         ma50_angle_5d=ma50_angle_5d, ma_gap_pct_above=ma_gap_pct_above,
         is_uptrend=is_uptrend,
         recent_low=recent_low, recent_high=recent_high, pos_pct=pos_pct,
@@ -789,8 +793,8 @@ def _resolve_stage(base: WyckoffBase, accum: AccumVerdict,
             if dist.start and dist.utad:
                 _ch.append('main_extra')
             channel = '+'.join(_ch) if _ch else 'none'
-    elif (base.rally_60 > RALLY_START_MIN_PCT
-          and base.rally_30 > RALLY_START_MIN_PCT
+    elif (base.rally_60 > base.start_min_pct
+          and base.rally_30 > base.start_min_pct
           and base.dev_ma200 > FB1_DEV_MA200_MIN
           and _ma50_reached_ma200(base.ma50, base.ma200)):
         # 2026-11-24: 方向口径统一成 rally (从区间最低收盘价起算的涨幅)。
@@ -801,7 +805,7 @@ def _resolve_stage(base: WyckoffBase, accum: AccumVerdict,
         #      近 30 天也得从低点起来 5%+ 才算启动。
         stage = 'Markup'; scores['Markup'] = 1; channel = 'fallback1'
     elif _fb2_base(base):
-        if base.rally_60 > RALLY_START_MIN_PCT and base.rally_30 > RALLY_START_MIN_PCT:
+        if base.rally_60 > base.start_min_pct and base.rally_30 > base.start_min_pct:
             # fallback2 → Markup: **从区间最低收盘价起算**的 60 日 + 30 日双向上
             # (2026-11-03: 加 slope_60 > 5 修 "60日跌但近30日反弹" 误判;
             #  实测拦住 000423 东阿阿胶 -10.18% / 002946 新乳业 -13.38%
@@ -838,7 +842,7 @@ def _fb2_base(base: WyckoffBase) -> bool:
         "跌势 → Accumulation" 那条是死代码。2026-11-03 修: 入口去掉 trend_30 门槛。
     """
     return (len(base.sub_events) >= 1
-            and base.rally_60 > RALLY_START_MIN_PCT)
+            and base.rally_60 > base.start_min_pct)
 
 
 def _resolve_stage_detail(base: WyckoffBase, stage: str,
@@ -934,6 +938,8 @@ def _build_output(base: WyckoffBase, stage: str, channel: str, scores: dict,
             # ── rally 口径 (2026-11-24 起是**唯一的方向口径**) ──
             #   从「区间内最低收盘价」起算的涨幅 → 表达「从低点起算涨了多少」
             "rally_60": round(base.rally_60, 2), "rally_30": round(base.rally_30, 2),
+            # 「已启动」门槛 (随标的类型不同) —— 渲染器显示门槛时读这里, 不写死字面量
+            "rally_start_min_pct": base.start_min_pct,
             "ma50_angle_5d": round(base.ma50_angle_5d, 2),
             "ma_gap_pct_above": round(base.ma_gap_pct_above, 2),
             "ma_gap_pct": round(abs(base.ma50 - base.ma200) / base.ma200 * 100, 2) if base.ma200 > 0 else 0,
@@ -982,7 +988,8 @@ def _build_output(base: WyckoffBase, stage: str, channel: str, scores: dict,
 # ============================================================================
 # 编排层 —— 生产唯一入口
 # ============================================================================
-def wyckoff_judge(i, arrs, sub_events, window, period_label):
+def wyckoff_judge(i, arrs, sub_events, window, period_label,
+                  start_min_pct: float = RALLY_START_MIN_PCT):
     """威科夫阶段判定 — O(1) per call，使用 kline_arrays.build_kline_features() 返回的预算数组。
 
     参数:
@@ -991,6 +998,11 @@ def wyckoff_judge(i, arrs, sub_events, window, period_label):
         sub_events:  该日期之前的 sub_events 名称集合（set[str]）
         window:      Wyckoff 回看窗口（与 arrs['window'] 一致即可）
         period_label: 'daily' / 'weekly'
+        start_min_pct: 「已启动」门槛 (rally_60 / rally_30 的比较阈值)。
+                      个股 RALLY_START_MIN_PCT (5%) / ETF RALLY_START_MIN_PCT_ETF (2.5%)。
+                      2026-11-24 加: 低波品种 (ETF) 的 rally 分布整体左移
+                      (实测 rally_60 中位 1.46% vs 个股 ~10%), 同一门槛对 ETF 相当于
+                      个股的 p86 → 严到几乎不可能启动 → ETF 用更小的门槛。
 
     算法源: WyckoffTradingAgent/core/wyckoff_engine.py 1:1 搬运, 入参 kline_arrays
     预计算后所有滑动窗口操作变 O(1), 比 _judge_full 慢路径快 3800-10000x.
@@ -1000,7 +1012,7 @@ def wyckoff_judge(i, arrs, sub_events, window, period_label):
                      → _resolve_stage → _build_output
     各阶段门可独立调用 / 单测; 判定口径与阈值**一字未改**。
     """
-    base = _extract_base(i, arrs, sub_events, window, period_label)
+    base = _extract_base(i, arrs, sub_events, window, period_label, start_min_pct)
     if base is None:
         return None
 

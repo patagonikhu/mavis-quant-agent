@@ -106,6 +106,13 @@ caches/analysis) 都走 `AnalysisEngine.analyze_history()`。两者子事件扫�
 报告里写「60 日」是错的 → renderer 用 `period_unit` 参数 (日/周) 分开。
 (2026-11-24 起方向判定统一成 rally; `slope_60` / `trend_30` 只作参考口径, 不再参与判定。)
 
+**「已启动」门槛分档 (2026-11-24)**: 个股 `RALLY_START_MIN_PCT = 5.0` / ETF `RALLY_START_MIN_PCT_ETF = 2.5`
+(按分位对齐 p65 —— rally 分布 ETF 整体左移, 同一门槛对 ETF 相当于 p14 → ETF 命中 3→0)。
+真源 = `tools/factors/wyckoff/helpers.py`; 传递链 = `wyckoff_judge(start_min_pct=)` →
+`base.start_min_pct` → `factor_values['rally_start_min_pct']` → 渲染器 `_start_min` (只读不算)。
+判定「是不是 ETF」用 `DataStore.get_etf_basic(code)`, **不用代码前缀猜**。
+→ 唯一一处按标的类型分档的判定阈值, 别扩散。
+
 ## 威科夫强度简写记法 (2026-11-05)
 
 报告「因子历史走势」表的「威科夫强度」列, 原「A天(日/周)」列改造而来

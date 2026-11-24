@@ -17,6 +17,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict
 
+from tools.factors.wyckoff.helpers import (
+    RALLY_START_MIN_PCT, RALLY_START_MIN_PCT_ETF,
+)
+
 
 # ============================================================
 # 1. 数据类
@@ -207,6 +211,17 @@ class WyckoffStrategy:
 
         score_map = {"Accumulation": 0.6, "Markup": 1.0, "Distribution": -0.6, "?": 0.0}
 
+        # 2026-11-24: 「已启动」门槛按标的类型分档 (ETF 更松, 见 helpers.RALLY_START_MIN_PCT_ETF)。
+        #   判定「是不是 ETF」用 etf_basic 表 (权威), 不用代码前缀猜 —— 同
+        #   analysis_result_signals.factor_history_lookback 的口径。
+        _start_min_pct = RALLY_START_MIN_PCT
+        try:
+            from tools.storage.store import DataStore
+            if DataStore.get_etf_basic(ctx.code):
+                _start_min_pct = RALLY_START_MIN_PCT_ETF
+        except Exception:
+            pass
+
         def _pre_scan(bars, period_label, arrs=None):
             if not bars or len(bars) < 30:
                 return []
@@ -265,7 +280,8 @@ class WyckoffStrategy:
                 sub_set = {e["name"] for e in evs_raw}
                 window  = arrs["window"]
                 out = wyckoff_judge(abs_idx, arrs, sub_set, window=window,
-                                    period_label=label)
+                                    period_label=label,
+                                    start_min_pct=_start_min_pct)
                 if out is None:
                     continue
                 # attach full event list (render 层需要 date/idx 字段)
