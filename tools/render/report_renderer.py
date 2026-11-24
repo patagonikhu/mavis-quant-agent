@@ -397,14 +397,9 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
 
     rows = []
 
-    # 2026-10-17 v4: 准备历史值代入, 让 Fallback 等"实际"列能展开完整计算过程
-    # closes 是完整 K 线 close 列表, i = len(closes) - 1
-    if closes and len(closes) > 60:
-        i = len(closes) - 1
-        c_i_60 = closes[i - 60] if i >= 60 else 0
-        c_i_31 = closes[i - 31] if i >= 31 else 0
-    else:
-        c_i_60 = c_i_31 = 0
+    # 2026-11-24: slope_60 / trend_30 退出判定后, 这里的代入值基准 (closes[i-60] / closes[i-31])
+    #   连同 _c_slope_abs / _c_slope_raw / _c_trend_raw 三个 cell 全部变成死代码 → 已删。
+    #   代入值现在统一走 rally 口径 (_c_rally60 / _c_rally30 = 区间最低收盘价)。
     # ma50[i-5]: 2026-11-03 改成**直接读生产值** fv['ma50_5d_ago']。
     #   原来是用 ma50_angle_5d 反算: ma50[i-5] = ma50[i] / (1 + angle/100) ——
     #   那是用「已被四舍五入到 2 位」的角度反解, 误差被放大, 且 angle=0 时直接置 0。
@@ -530,8 +525,6 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     #   弱信号路径 (A OR B OR C) + fallback2 → Accumulation 两块 → **无条件渲染**。
     #   原来整块被 `if stage == "Accumulation"` 挡住 → 当前阶段是 Markup / Distribution / ? 的票
     #   完全看不到这段, 读者无从知道「Accumulation 的分数从哪来、为什么不是它」。
-    _sl60 = fv.get("slope_60", 0)
-    _tr30 = fv.get("trend_30", 0)
     _pos = fv.get("pos_pct", 0)
     _dev200 = fv.get("dev_ma200", 0)
     _rl = fv.get("recent_low", 0)
@@ -553,18 +546,8 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
         return f"`{formula}` → `{subst}` → {result}"
 
     # ── 公式 + 代入值 + 结果 (公式全部对齐 stage_factor.py / helpers.py 真实算法) ──
-    _c_slope_abs = _cell(
-        "abs(slope_60)=abs((p/closes[i-60]-1)*100)",
-        f"abs(({p:.2f}/{c_i_60:.2f}-1)*100)=abs({_sl60:+.2f})",
-        f"= {abs(_sl60):.2f}")
-    _c_slope_raw = _cell(
-        "slope_60=(p/closes[i-60]-1)*100",
-        f"({p:.2f}/{c_i_60:.2f}-1)*100={_sl60:+.2f}",
-        f"= {_sl60:+.2f}%")
-    _c_trend_raw = _cell(
-        "trend_30=(p/closes[i-31]-1)*100",
-        f"({p:.2f}/{c_i_31:.2f}-1)*100={_tr30:+.2f}",
-        f"= {_tr30:+.2f}%")
+    # 2026-11-24: slope_60 / trend_30 的三个 cell (abs/raw/raw) 已删 —— 它们只服务于
+    #   已退出判定的旧口径, 留着就是死代码 (命名规范第 5 条: 死代码立即删)。
     # 2026-11-24 加: rally 口径的代入值 = 区间最低收盘价 (closes 末 n 根的最小值)。
     #   rally_60 / rally_30 从「区间最低收盘价」起算, 是 fallback2 上涨分支 + weak_A 排除的
     #   **共同口径** (helpers.RALLY_START_MIN_PCT)。
@@ -780,8 +763,6 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     _ma250 = fv.get("ma200", 0)          # window(250) 均线 —— dev_ma200 的分母
     _rl = fv.get("recent_low", 0)
     _rh = fv.get("recent_high", 0)
-    _s60 = fv.get("slope_60", 0)
-    _t30 = fv.get("trend_30", 0)
     _dm200 = fv.get("dev_ma200", 0)
 
     # 共用片段: 公式 → 代入值 → 结果

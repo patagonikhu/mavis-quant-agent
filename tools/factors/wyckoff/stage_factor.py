@@ -74,7 +74,7 @@ ACCUM_VOL_RATIO_MAX = 0.75       # 缩量比 < 0.75 才算量能萎缩
 ACCUM_B_TEST_LOOKBACK = 60       # B 阶段底部测试回看根数 (含当前根)
 ACCUM_B_TEST_TOL = 0.05          # B 测试: |low - 期间低点| / 期间低点 ≤ 5%
 ACCUM_C_LOW_RATIO = 0.97         # C 阶段: 20 日低点 ≥ 期间低点 × 0.97
-ACCUM_WEAK_SLOPE_ABS_MAX = 8.0   # 弱信号 A: |slope_60| < 8
+ACCUM_WEAK_RALLY_MAX = 8.0      # 弱信号 A: rally_60 < 8 (从 60 日最低收盘价起算涨不到 8%)
 ACCUM_WEAK_POS_LO = 25           # 弱信号 A: 位置 % 区间下界 (不含)
 ACCUM_WEAK_POS_HI = 75           # 弱信号 A: 位置 % 区间上界 (不含)
 ACCUM_WEAK_POS_BELOW = 30        # 弱信号 B/C: 位置 % 上限
@@ -352,8 +352,10 @@ def _extract_base(i, arrs, sub_events, window, period_label,
     trend_30 = arrs['trend_30'][i]
     # 2026-11-24: rally 口径 —— 从「区间最低收盘价」算起的涨幅, 而非「固定起点前收盘价」。
     #   rally_60 = (close / min(close[-60:]) - 1) * 100, rally_30 同理 (30 根窗口)。
-    #   语义: 区间内从低点起算的累计涨幅, 恒 >= 0 (跌势下为 0), 表达不了「跌」→
-    #   因此只用于 fallback2 的**上涨**分支, 跌势分支仍用 slope_60 / trend_30。
+    #   语义: 区间内从低点起算的累计涨幅, 恒 >= 0 (跌势下为 0)。
+    #   ⚠️ 恒 >= 0 → 表达不了「跌」→ 原 fallback2 的「跌势分支」恒假 → 已删。
+    #      方向判定**全部**统一成 rally (is_uptrend / weak_A / fallback1 / fallback2),
+    #      slope_60 / trend_30 只作为 factor_values 参考口径输出, 不再参与判定。
     rally_60 = arrs['rally_60'][i]
     rally_30 = arrs['rally_30'][i]
 
@@ -542,7 +544,7 @@ def _eval_accumulation(base: WyckoffBase) -> AccumVerdict:
     #    真实案例: 600885 宏发股份 20261105, 收盘 +1.49%、离 60 日低点 +15.31%,
     #    只因 slope_60 从 -9.23 跨到 -7.85 就从 Markup 翻成 Accumulation → 用户指出。)
     #   ⚠️ 用户明确要求 weak_A **不要额外加排除条件** —— 换口径就够了, 不加补丁。
-    weak_A_ok = (base.rally_60 < ACCUM_WEAK_SLOPE_ABS_MAX
+    weak_A_ok = (base.rally_60 < ACCUM_WEAK_RALLY_MAX
                  and ACCUM_WEAK_POS_LO < base.pos_pct < ACCUM_WEAK_POS_HI
                  and has_accum_ev)
     weak_B_ok = (base.pos_pct < ACCUM_WEAK_POS_BELOW

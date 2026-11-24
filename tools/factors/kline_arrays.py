@@ -159,8 +159,9 @@ def build_kline_features(closes, highs, lows, vols, window=250, pos_lookback=60)
     #   rally 口径用「区间最低收盘价」做基准, 语义 = 「从最近这个低点反弹了多少」,
     #   更贴合威科夫「从底部启动」的意思 (2026-11-24 用户提出, 600885 在 20261104
     #   就是因为固定起点基准把当根判成了未知, 改 rally 后判成主升浪)。
-    #   ⚠️ rally 恒 >= 0 —— 表达不了「跌」, 所以 fallback2 的**跌势分支仍用
-    #      slope_60 / trend_30**, 只有上涨分支改用 rally (见 stage_factor.py)。
+    #   ⚠️ rally 恒 >= 0 —— 表达不了「跌」→ 原 fallback2 的「跌势分支」恒假 → 已删。
+    #   方向判定**全部**统一成 rally (2026-11-24), slope_60 / trend_30 仍在这里算,
+    #   但只作为 factor_values 的参考口径输出, **不再参与任何判定**。
     rmin_close_60 = rolling_min(closes, 60)
     rmin_close_30 = rolling_min(closes, 30)
     rally_60_arr = [

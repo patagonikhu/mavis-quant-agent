@@ -821,6 +821,15 @@ vs `rally_60 = +15.31` (从 60 日低点起来 15% → 「已启动」)。
   `_resolve_stage` 的 fallback1 + fallback2 全部换 rally。
 - 渲染器同步 (不改就会出现「报告说的不是代码判的」): is_uptrend 展示、weak_A 行、
   fallback1 表、fallback2 表、`_CH_LABEL` 标签全部换成 rally 口径 + 公式代入值。
+- **残留清理 (2026-11-24 同日补)**: 判定链里 slope_60 / trend_30 **零残留**
+  (只作为 factor_values 参考口径输出), 但顺手清掉 3 类非判定残留:
+  ① 渲染器 `_c_slope_abs` / `_c_slope_raw` / `_c_trend_raw` + `_sl60` / `_tr30` /
+  `_s60` / `_t30` + `c_i_60` / `c_i_31` —— 全部无引用 = 死代码 → 删 (命名规范第 5 条);
+  ② 常量 `ACCUM_WEAK_SLOPE_ABS_MAX` → **`ACCUM_WEAK_RALLY_MAX`** (名字还带 SLOPE,
+  判的却是 rally_60) → 改名;
+  ③ `kline_arrays.py` / `stage_factor.py` 里「跌势分支仍用 slope_60/trend_30」的
+  **过期注释** (那个分支 11-24 已删) → 改。
+  → 逐字节 diff 验证: 600885 / 300476 / 002475 三份详报 **sha256 完全一致** (纯删除, 零行为变化)。
 
 **验证**: `tools.verify` 全绿 (215 passed); 600885 @11-02~11-09 全判 Markup,
 且 **11-03 起走主路径 `main_weak`** (不再靠 fallback 兜) —— rally 口径让信号更「正」。
