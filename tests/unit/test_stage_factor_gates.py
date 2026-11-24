@@ -118,8 +118,9 @@ def test_extract_base_returns_none_out_of_range():
 def test_is_uptrend_uses_shared_dev_ma200_constant():
     """is_uptrend 的 dev_ma200 门槛必须走 helpers.UPTREND_DEV_MA200_MIN (-15)"""
     arrs = _mk_arrs()
-    arrs['slope_60'] = [5.0] * 260
-    arrs['trend_30'] = [0.0] * 260
+    # 2026-11-24: 方向口径统一成 rally (从区间最低收盘价起算), 门槛 RALLY_START_MIN_PCT = 5
+    arrs['rally_60'] = [8.0] * 260
+    arrs['rally_30'] = [8.0] * 260
 
     # 乖离 -12% → 高于门槛 → is_uptrend 成立
     arrs['ma_window'] = [10.0 / (1 - 0.12)] * 260
@@ -293,21 +294,26 @@ def test_resolve_stage_distribution_channel_joins_with_plus():
 def test_resolve_stage_fallback1_writes_back_scores():
     """主路径全 0 → fallback1 命中 → scores['Markup'] 写回 1"""
     a, m, d = _verdicts()
-    b = _base(slope_60=1.0, dev_ma200=0.0, ma50=11.0, ma200=10.0, trend_30=0.0)
+    b = _base(rally_60=8.0, rally_30=8.0, dev_ma200=0.0, ma50=11.0, ma200=10.0)
     stage, channel, scores = _resolve_stage(b, a, m, d)
     assert stage == 'Markup'
     assert channel == 'fallback1'
     assert scores['Markup'] == 1
 
 
-def test_resolve_stage_fallback2_accum_branch_is_reachable():
-    """fallback2 的 Accumulation 分支 (双向下) 不是死代码"""
+def test_resolve_stage_fallback2_accum_branch_removed():
+    """2026-11-24: 方向口径统一成 rally 后, fallback2 的「跌势 → Accumulation」分支
+    恒假 (rally 恒 >= 0) → **已删除** (死代码立即删)。
+
+    「还在底部」的语义改由 weak_A 承担 (`rally_60 < 8` = 从 60 日低点涨不到 8%)。
+    """
     a, m, d = _verdicts()
-    b = _base(slope_60=-8.0, trend_30=-8.0, sub_events={'Spring'})
-    stage, channel, scores = _resolve_stage(b, a, m, d)
-    assert stage == 'Accumulation'
-    assert channel == 'fallback2_accum'
-    assert scores['Accumulation'] == 1
+    b = _base(slope_60=-8.0, trend_30=-8.0, rally_60=0.0, rally_30=0.0,
+              sub_events={'Spring'})
+    stage, channel, _ = _resolve_stage(b, a, m, d)
+    # 入口要求 rally_60 > 5 → 不成立 → 不会落到任何 fallback2 分支
+    assert channel != 'fallback2_accum'
+    assert stage in ('?', 'Accumulation')
 
 
 def test_resolve_stage_fallback2_markup_uses_rally_not_slope():
@@ -320,8 +326,9 @@ def test_resolve_stage_fallback2_markup_uses_rally_not_slope():
     (真实案例: 600885 宏发股份 20261104)
     """
     a, m, d = _verdicts()
+    # ma50 < ma200 → fallback1 的「MA50 够到 MA200」不成立 → 不会抢在 fallback2 前面
     b = _base(slope_60=-9.2, trend_30=-4.9, rally_60=13.6, rally_30=6.1,
-              sub_events={'SOS'})
+              ma50=9.0, ma200=10.0, dev_ma200=-30.0, sub_events={'SOS'})
     stage, channel, scores = _resolve_stage(b, a, m, d)
     assert stage == 'Markup'
     assert channel == 'fallback2_markup'
@@ -339,14 +346,54 @@ def test_resolve_stage_fallback2_markup_still_needs_rally_both_sides():
 
 
 def test_resolve_stage_fallback2_accum_branch_ignores_rally():
-    """跌势分支仍用 slope_60 / trend_30 —— rally 恒 >= 0, 表达不了跌"""
+    """rally 够大 → 命中上涨分支 (fallback2 只剩这一个出口)"""
     a, m, d = _verdicts()
     b = _base(slope_60=-8.0, trend_30=-8.0, rally_60=20.0, rally_30=15.0,
-              sub_events={'Spring'})
+              ma50=9.0, ma200=10.0, dev_ma200=-30.0, sub_events={'Spring'})
     stage, channel, _ = _resolve_stage(b, a, m, d)
-    # rally 够大 → 先命中上涨分支 (if/elif 顺序), 不是跌势分支
     assert stage == 'Markup'
     assert channel == 'fallback2_markup'
+
+
+# ---------------------------------------------------------------------------
+# weak_A 的 rally 排除条件 (2026-11-24)
+# ---------------------------------------------------------------------------
+
+def test_weak_A_uses_rally_not_slope():
+    """2026-11-24: weak_A 的斜率条件换成 rally 口径 → `rally_60 < 8`。
+
+    真实案例: 600885 宏发股份 20261105
+      旧: slope_60 = -7.85 (abs < 8 ✓) / pos_pct = 57.9 ✓ / 有 Spring ✓
+          → weak_A 成立 → 主路径 Accumulation 压掉 fallback2 → 阶段从 M 翻成 A
+          (价格当天 +1.49%, 离 60 日低点 +15.31% —— 涨了反而 M→A)
+      新: rally_60 = 15.31 (≥ 8 → weak_A 不成立) → 落到 fallback2 的 rally 上涨分支 → Markup
+    """
+    from tools.factors.wyckoff.stage_factor import _eval_accumulation
+    a, m, d = _verdicts()
+    b = _base(slope_60=-7.85, trend_30=-3.69, rally_60=15.31, rally_30=15.31,
+              pos_pct=57.9, ma50=9.0, ma200=10.0, dev_ma200=-30.0,
+              sub_events={'Spring'})
+    ac = _eval_accumulation(b)
+    assert ac.detail['weak_A_ok'] is False
+    assert ac.score == 0
+    # 落到 fallback2 的 rally 上涨分支 → Markup
+    stage, channel, _ = _resolve_stage(b, a, m, d)
+    assert stage == 'Markup'
+    assert channel == 'fallback2_markup'
+
+
+def test_weak_A_still_fires_when_still_at_bottom():
+    """rally_60 < 8 (还在底部) → weak_A 照常成立 (别把这条信号打死)"""
+    from tools.factors.wyckoff.stage_factor import _eval_accumulation
+    a, m, d = _verdicts(accum_score=1, weak_hit='A')   # weak_A 成立 → Accumulation +1 分
+    b = _base(slope_60=-7.85, trend_30=-3.69, rally_60=4.9, rally_30=4.9,
+              pos_pct=57.9, sub_events={'Spring'})
+    ac = _eval_accumulation(b)
+    assert ac.detail['weak_A_ok'] is True
+    assert ac.weak_hit == 'A'
+    stage, channel, _ = _resolve_stage(b, a, m, d)
+    assert stage == 'Accumulation'
+    assert channel == 'main_weak_A'
 
 
 def test_resolve_stage_unknown_when_nothing_matches():

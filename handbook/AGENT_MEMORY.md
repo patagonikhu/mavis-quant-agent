@@ -102,8 +102,9 @@ caches/analysis) 都走 `AnalysisEngine.analyze_history()`。两者子事件扫�
 → 实测 67 只里 **1 只日线 + 8 只周线** 判定不同 (死路径更宽松, 多认出 EVR)。
 **验证口径时必须用 `analyze_history`, 用 `WyckoffStrategy().analyze()` 会得到错数。**
 
-**周线段文案单位**: 生产侧 `slope_60` / `trend_30` 是**按周期 bars** 算的 (周线段 = 60 周/30 周),
-报告里写「60 日斜率」是错的 → renderer 用 `period_unit` 参数 (日/周) 分开。
+**周线段文案单位**: 生产侧 `rally_60` / `rally_30` 是**按周期 bars** 算的 (周线段 = 60 周/30 周),
+报告里写「60 日」是错的 → renderer 用 `period_unit` 参数 (日/周) 分开。
+(2026-11-24 起方向判定统一成 rally; `slope_60` / `trend_30` 只作参考口径, 不再参与判定。)
 
 ## 威科夫强度简写记法 (2026-11-05)
 
@@ -118,7 +119,7 @@ caches/analysis) 都走 `AnalysisEngine.analyze_history()`。两者子事件扫�
 | `m1` | Markup 弱信号门 (weak) |
 | `m2` | Markup 加分线 (extra_only) |
 | `mf1` | Markup **fallback1** 兜底 (4 项软条件) |
-| `mf2` | Markup **fallback2** 兜底 (sub-event + 60周期斜率向上 + 30周期趋势向上) |
+| `mf2` | Markup **fallback2** 兜底 (sub-event + rally_60>5 + rally_30>5, 从区间最低收盘价起算) |
 | `A` | Accumulation (不分强弱档, 一律 A) |
 | `D` | Distribution (不分强弱档, 一律 D) |
 | `—` | 未判定 (stage=`?` 或 strength=`none`/缺失) |

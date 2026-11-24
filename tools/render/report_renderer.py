@@ -39,10 +39,9 @@ from typing import Optional
 
 from tools.analysis.render_data import RenderData
 from tools.factors.wyckoff.helpers import (
-    _ma50_reached_ma200, MA50_MA200_TOLERANCE, FB1_TREND30_MIN, MARKUP_ANGLE_MIN,
+    _ma50_reached_ma200, MA50_MA200_TOLERANCE, MARKUP_ANGLE_MIN,
     ACCUM_MA_GAP_MAX_PCT, ma50_reached_threshold, ma50_long_gap_pct,
-    strength_label, strength_token, UPTREND_DEV_MA200_MIN,
-    FB2_SLOPE_ABS_MIN, FB2_TREND_ABS_MIN,
+    strength_label, strength_token, UPTREND_DEV_MA200_MIN, RALLY_START_MIN_PCT,
 )
 
 
@@ -333,8 +332,8 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
         "main_strict": "主路径强信号 (金叉 + 持续 MA200 上方 + MA gap > 0.5% + 上升趋势)",
         "main_weak": "主路径弱信号 (价格在 MA200 上方 + MA gap > 0.5% + 上升趋势)",
         "main_extra": "主路径加分线 (MA20 偏离 > 5% + 价格位置 > 60% + 上升趋势)",
-        "fallback1": f"fallback1 (4 项软条件: slope_60>0 + dev_ma200>-15% + MA50 够到 MA200 + trend_30>{FB1_TREND30_MIN:g})",
-        "fallback2_markup": f"fallback2 → Markup (sub-event + 60{_u}从区间最低收盘价反弹 >{FB2_SLOPE_ABS_MIN:g}% + 30{_u}同口径 >{FB2_TREND_ABS_MIN:g}%)",
+        "fallback1": f"fallback1 (4 项软条件: rally_60>{RALLY_START_MIN_PCT:g}% + rally_30>{RALLY_START_MIN_PCT:g}% + dev_ma200>-15% + MA50 够到 MA200)",
+        "fallback2_markup": f"fallback2 → Markup (sub-event + 60{_u}从区间最低收盘价反弹 >{RALLY_START_MIN_PCT:g}% + 30{_u}同口径 >{RALLY_START_MIN_PCT:g}%)",
     }
 
     def _channel_label(ch: str) -> str:
@@ -382,7 +381,7 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
         # 2026-11-03: '?' 阶段原本 pass_method 留空 → 渲染成 "****" (空加粗)。
         #   none = 三阶段都没给出得分; fb2_base_unresolved = fallback2 基础命中但方向不明。
         if channel == "fb2_base_unresolved":
-            pass_method = f"fallback2 基础命中但阶段未解 (有 sub-event + |slope_60|>{FB2_SLOPE_ABS_MIN:g}, 但 rally / 跌势方向不明确)"
+            pass_method = f"fallback2 基础命中但阶段未解 (有 sub-event + rally_60>{RALLY_START_MIN_PCT:g}%, 但 rally_30 未到 {RALLY_START_MIN_PCT:g}%)"
         else:
             pass_method = "未判定 — 三阶段均未给出得分"
 
@@ -562,6 +561,24 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
         "trend_30=(p/closes[i-31]-1)*100",
         f"({p:.2f}/{c_i_31:.2f}-1)*100={_tr30:+.2f}",
         f"= {_tr30:+.2f}%")
+    # 2026-11-24 加: rally 口径的代入值 = 区间最低收盘价 (closes 末 n 根的最小值)。
+    #   rally_60 / rally_30 从「区间最低收盘价」起算, 是 fallback2 上涨分支 + weak_A 排除的
+    #   **共同口径** (helpers.RALLY_START_MIN_PCT)。
+    _rally60 = fv.get("rally_60", 0)
+    _rally30 = fv.get("rally_30", 0)
+
+    def _rally_base(n_win: int) -> float:
+        return min(closes[-n_win:]) if closes and len(closes) >= n_win else 0.0
+    _rb60 = _rally_base(60)
+    _rb30 = _rally_base(30)
+    _c_rally60 = _cell(
+        "rally_60=(p/min(closes[i-59..i])-1)*100",
+        f"({p:.2f}/{_rb60:.2f}-1)*100={_rally60:+.2f}",
+        f"= {_rally60:+.2f}%")
+    _c_rally30 = _cell(
+        "rally_30=(p/min(closes[i-29..i])-1)*100",
+        f"({p:.2f}/{_rb30:.2f}-1)*100={_rally30:+.2f}",
+        f"= {_rally30:+.2f}%")
     _c_pos = _cell(
         "pos_pct=(p-recent_low)/(recent_high-recent_low)*100",
         f"({p:.2f}-{_rl:.2f})/({_rh:.2f}-{_rl:.2f})*100={_pos:.1f}",
@@ -604,12 +621,19 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     rows.append("")
     rows.append("| 弱信号分支 | 阈值 | 实际 (公式 + 代入值 + 结果) | 条件成立 | 实际计分 |")
     rows.append("|---|---|---|---|---|")
-    rows.append(f"| **A. 横盘/低位 + 累积 sub-event** ⭐ | `abs(slope_60) < 8` 且 `25 < pos_pct < 75` 且有 Spring/LPS/EVR | "
-                f"①{_c_slope_abs} (需 <8)<br>②{_c_pos} (需 25~75)<br>③{_c_ev} | {_yn(_wA)} | {_score_mark('A')} |")
+    rows.append(f"| **A. 还在底部 + 累积 sub-event** ⭐ | `rally_60 < 8` (从 60 日最低收盘价起算涨不到 8%) "
+                f"且 `25 < pos_pct < 75` 且有 Spring/LPS/EVR | "
+                f"①{_c_rally60} (需 <8)<br>②{_c_pos} (需 25~75)<br>③{_c_ev} | {_yn(_wA)} | {_score_mark('A')} |")
     rows.append(f"| B. 深跌 + 累积 sub-event | `pos_pct < 30` 且 `dev_ma200 < -5` 且有 Spring/LPS/EVR | "
                 f"①{_c_pos} (需 <30)<br>②{_c_dev} (需 <-5%)<br>③{_c_ev} | {_yn(_wB)} | {_score_mark('B')} |")
     rows.append(f"| C. 深跌 + 任意 sub-event | `pos_pct < 30` 且 `dev_ma200 < -5` 且 `len(sub_events) >= 1` | "
                 f"①{_c_pos} (需 <30)<br>②{_c_dev} (需 <-5%)<br>③{_c_ns} | {_yn(_wC)} | {_score_mark('C')} |")
+    rows.append("")
+    rows.append("> 📖 **A 分支的口径 (2026-11-24 改成 rally)**: 原来是 `abs(slope_60) < 8` —— "
+                "基准「固定起点前收盘价」会把一只**已经涨了 15% 的票**的斜率拉平, "
+                "于是在涨的票也被判成「还在吸筹」"
+                "(真实案例: 600885 宏发股份 20261105, 收盘 +1.49%, 却从 Markup 翻成 Accumulation)。"
+                "→ 换成 `rally_60 < 8` = 「从 60 日最低收盘价起算涨不到 8%」= 真的还在底部。")
     rows.append("")
     if _pass_all:
         rows.append("> **实际命中分支: —** —— 严格 AND 门已通过并给出分数, 弱信号 A/B/C 分支**未参与计分**。")
@@ -640,12 +664,9 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     rows.append("")
     rows.append("| fallback2 → Accumulation | 阈值 | 实际 (公式 + 代入值 + 结果) | 本次状态 |")
     rows.append("|---|---|---|---|")
-    rows.append(f"| 真跌势 (60{_u}+30{_u}双向下) | 有 sub_event 且 `slope_60 < -{FB2_SLOPE_ABS_MIN:g}` 且 `trend_30 < -{FB2_TREND_ABS_MIN:g}` | "
-                f"①{_c_slope_raw} (需 <-{FB2_SLOPE_ABS_MIN:g})<br>②{_c_trend_raw} (需 <-{FB2_TREND_ABS_MIN:g})<br>③{_c_ns} | "
-                f"{'✅ **本票走的就是这条**' if _fb2_accum else '⬜ 未走'} |")
+    rows.append(f"| ~~fallback2 → Accumulation (真跌势)~~ | — | **2026-11-24 已删除** (rally 恒 ≥ 0 → 该分支恒假 = 死代码) | — |")
     rows.append("")
-    rows.append(f"> **该分支语义**: 60 {_u}与 30 {_u}**双向下** → 判定为「真跌势中的底部累积区」, "
-                f"而不是主升浪。注意它**不看 MA200 位置 / 不看量能 / 不要求近期事件**。")
+    rows.append(f"> **「还在底部」现在由 weak_A 承担**: `rally_60 < 8` (从 60 日最低收盘价起算涨不到 8%)。")
     rows.append("")
 
     # Markup 主升浪条件 (核心修改: 实际列展开公式)
@@ -767,10 +788,10 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
               f"={_gap:.2f}% (>0.5%)")
     # ⚠️ 阈值走 helpers.UPTREND_DEV_MA200_MIN (跟生产侧 stage_factor.py 共用同一个常量),
     #   别在这里写死字面量 —— 写死就会出现「报告写的门槛跟代码实际用的不是同一个」。
-    _c_up = (f"`is_uptrend`={_up} (slope_60={_s60:+.2f} (>0) 且 "
+    _c_up = (f"`is_uptrend`={_up} (rally_60={_rally60:+.2f} (>{RALLY_START_MIN_PCT:g}) 且 "
+             f"rally_30={_rally30:+.2f} (>{RALLY_START_MIN_PCT:g}) 且 "
              f"dev_ma200=({_p_now:.2f}/MA250 {_ma250:.2f}-1)×100={_dm200:+.2f}% "
-             f"(>{UPTREND_DEV_MA200_MIN:g}) 且 "
-             f"trend_30={_t30:+.2f} (>-15))")
+             f"(>{UPTREND_DEV_MA200_MIN:g}))")
     _c_am200 = f"`above_ma200`={_am200} (价格 {_p_now:.2f} > 真MA200 {ma200_gap:.2f})"
     _c_d20 = f"`dev_ma20`=({_p_now:.2f}/{_ma20:.2f}-1)×100={_d20:+.2f}% (>5%)"
     _c_pp = (f"`pos_pct`=({_p_now:.2f}-{_rl:.2f})/({_rh:.2f}-{_rl:.2f})×100"
@@ -823,12 +844,10 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     rows.append("")
     rows.append("| 条件 | 阈值 | 实际 (公式 + 代入值 + 结果) | 满足 |")
     rows.append("|---|---|---|---|")
-    slope_60 = fv.get("slope_60", 0)
     dev_ma200 = fv.get("dev_ma200", 0)
-    trend_30 = fv.get("trend_30", 0)
     _ma50_ma200_ok = _ma50_reached_ma200(ma50, ma200)
-    # 60 日斜率 — 3 步展开
-    rows.append(f"| 60 {_u}斜率向上 | slope_60 > 0 | `(p/closes[i-60]-1)*100 = ({p:.2f}/{c_i_60:.2f}-1)*100 = {(p/c_i_60-1)*100:+.2f}%` | {_yn(slope_60 > 0)} |")
+    # 已从 60 日 / 30 日低点启动 — 3 步展开 (rally 口径)
+    rows.append(f"| 60 {_u}已从低点启动 | rally_60 > {RALLY_START_MIN_PCT:g}% | {f"`{_c_rally60}` → = {_rally60:+.2f}% (需 >{RALLY_START_MIN_PCT:g})"} | {_yn(_rally60 > RALLY_START_MIN_PCT)} |")
     # MA250 偏离 — fallback1 代码用的就是 window(250) 均线 (stage_factor.py::_extract_base 的 ma200),
     #   不是真 MA200 → 标签必须写 MA250, 否则跟 Markup 段的真 MA200 混淆。
     rows.append(f"| MA250 偏离不深 | dev_ma200 > -15% | `(p/ma250-1)*100 = ({p:.2f}/{ma200:.2f}-1)*100 = {dev_ma200:+.2f}%` | {_yn(dev_ma200 > -15)} |")
@@ -837,9 +856,9 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     _ma50_thr = ma50_reached_threshold(ma200)
     rows.append(f"| MA50 接近 MA250 | MA50 ≥ MA250 × {MA50_MA200_TOLERANCE} | "
                 f"`{ma50:.2f} ≥ {ma200:.2f} × {MA50_MA200_TOLERANCE} = {_ma50_thr:.2f}` | {_yn(_ma50_ma200_ok)} |")
-    # 30 日不崩 — 3 步展开
-    rows.append(f"| 30 {_u}不崩 | trend_30 > {FB1_TREND30_MIN:g}% | `(p/closes[i-31]-1)*100 = ({p:.2f}/{c_i_31:.2f}-1)*100 = {(p/c_i_31-1)*100:+.2f}%` | {_yn(trend_30 > FB1_TREND30_MIN)} |")
-    fb_pass = slope_60 > 0 and dev_ma200 > -15 and _ma50_ma200_ok and trend_30 > FB1_TREND30_MIN
+    rows.append(f"| 30 {_u}已从低点启动 | rally_30 > {RALLY_START_MIN_PCT:g}% | {f"`{_c_rally30}` → = {_rally30:+.2f}% (需 >{RALLY_START_MIN_PCT:g})"} | {_yn(_rally30 > RALLY_START_MIN_PCT)} |")
+    fb_pass = (_rally60 > RALLY_START_MIN_PCT and _rally30 > RALLY_START_MIN_PCT
+               and dev_ma200 > -15 and _ma50_ma200_ok)
     rows.append(f"| **Fallback 触发** | 4 项全满足 | — | {_yn(fb_pass)} |")
     rows.append("")
     rows.append("> 📖 **Fallback 设计哲学**: 严格金叉漏检『已走强但金叉未完成』的票(主力压住空头但 MA50 还没破 MA200), "
@@ -861,14 +880,11 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     # ⚠️ 2026-11-24: fallback2 的**上涨分支**改用 rally 口径 (从区间最低收盘价起算的涨幅),
     #   跟 stage_factor.py::_resolve_stage 同步。判定值读生产侧 factor_values.rally_60/30,
     #   渲染器不自己算结论 —— 只把生产公式排版出来。
-    rally_60 = fv.get("rally_60", 0)
-    rally_30 = fv.get("rally_30", 0)
-    fb2_slope_ok = slope_60 > FB2_SLOPE_ABS_MIN or slope_60 < -FB2_SLOPE_ABS_MIN
-    # 2026-11-03 同步 stage_factor.py 的修复: Accumulation 分支要求**双向下**
-    #   (原来只有 trend_30 < -5, 跟代码里的 slope_60 < -5 && trend_30 < -5 不一致)
-    fb2_trend_up = rally_60 > FB2_SLOPE_ABS_MIN and rally_30 > FB2_TREND_ABS_MIN
-    fb2_trend_dn = trend_30 < -FB2_TREND_ABS_MIN and slope_60 < -FB2_SLOPE_ABS_MIN
-    fb2_entry = fb2_slope_ok and (fb2_trend_up or fb2_trend_dn)
+    rally_60 = _rally60
+    rally_30 = _rally30
+    fb2_entry_ok = rally_60 > RALLY_START_MIN_PCT
+    fb2_trend_up = rally_60 > RALLY_START_MIN_PCT and rally_30 > RALLY_START_MIN_PCT
+    fb2_entry = fb2_entry_ok and fb2_trend_up
     rows.append("**Fallback 路径 2** (sub-event + 方向, fallback1 不满足时启动):")
     rows.append("")
     rows.append("| 条件 | 阈值 | 实际 (公式 + 代入值 + 结果) | 满足 |")
@@ -878,61 +894,31 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     #   这张表原来只有裸值 (`slope_60 = +6.40%`) → 跟同段的 fallback1 表 / 上面的
     #   Accumulation 表信息层级不一致 (那两张都有公式 + 代入值 + 结果)。
     #   现在统一成三段式: 公式 → 代入值 → 结果, 阈值跟在后面。
-    # 2026-11-24 加: rally 的代入值 = 区间最低收盘价 (closes 末 n 根的最小值)。
-    def _rally_base(n_win: int) -> float:
-        return min(closes[-n_win:]) if closes and len(closes) >= n_win else 0.0
-    _rb60 = _rally_base(60)
-    _rb30 = _rally_base(30)
-    _c_rally60 = _cell(
-        "rally_60=(p/min(closes[i-59..i])-1)*100",
-        f"({p:.2f}/{_rb60:.2f}-1)*100={rally_60:+.2f}",
-        f"= {rally_60:+.2f}%")
-    _c_rally30 = _cell(
-        "rally_30=(p/min(closes[i-29..i])-1)*100",
-        f"({p:.2f}/{_rb30:.2f}-1)*100={rally_30:+.2f}",
-        f"= {rally_30:+.2f}%")
+    # ⚠️ 2026-11-24: rally 的代入值单元格 (_c_rally60 / _c_rally30) 已在上面定义好, 直接复用。
     _c_sub_fb2 = f"`len(active_sub_events)`={n_sub} ({_sub_names}) (需 ≥1)"
-    _c_fb2_slope = f"{_c_slope_abs} (需 >{FB2_SLOPE_ABS_MIN:g})"
-    _c_fb2_up = f"①{_c_rally60} (需 >{FB2_SLOPE_ABS_MIN:g})<br>②{_c_rally30} (需 >{FB2_TREND_ABS_MIN:g})"
-    _c_fb2_dn = f"①{_c_trend_raw} (需 <-{FB2_TREND_ABS_MIN:g})<br>②{_c_slope_raw} (需 <-{FB2_SLOPE_ABS_MIN:g})"
+    _c_fb2_up = f"①{_c_rally60} (需 >{RALLY_START_MIN_PCT:g})<br>②{_c_rally30} (需 >{RALLY_START_MIN_PCT:g})"
     rows.append(f"| 有 sub-event | ≥ 1 个 | {_c_sub_fb2} | {_yn(n_sub >= 1)} |")
-    rows.append(f"| 60 {_u}斜率明显 (入口) | \\|slope_60\\| > {FB2_SLOPE_ABS_MIN:g} | {_c_fb2_slope} | {_yn(fb2_slope_ok)} |")
-    # 2026-11-03 改渲染: 「30日趋势向上 / 向下」是 **互斥分支** (if/elif),
-    #   原来两条都列出来, 未走的那条显示 ❌ 容易被读成「有条件没过」→
-    #   误以为 fallback2 不成立。改成只渲染**实际走的那个分支**, 另一条注明「未走」。
-    _up_cond = f"rally_60 > {FB2_SLOPE_ABS_MIN:g} 且 rally_30 > {FB2_TREND_ABS_MIN:g}"
-    _dn_cond = f"trend_30 < -{FB2_TREND_ABS_MIN:g} 且 slope_60 < -{FB2_SLOPE_ABS_MIN:g}"
-    _up_name = "**从区间最低价反弹** (→ Markup 分支)"
-    if fb2_trend_up:
-        rows.append(f"| {_up_name} | {_up_cond} | "
-                    f"{_c_fb2_up} | ✅ |")
-        rows.append(f"| 真跌势双向下 (→ Accumulation 分支) | {_dn_cond} | "
-                    f"{_c_fb2_dn} | ⬜ 未走 |")
-        fb2_result = "→ Markup"
-    elif fb2_trend_dn:
-        rows.append(f"| 从区间最低价反弹 (→ Markup 分支) | {_up_cond} | "
-                    f"{_c_fb2_up} | ⬜ 未走 |")
-        rows.append(f"| **真跌势双向下** (→ Accumulation 分支) | {_dn_cond} | "
-                    f"{_c_fb2_dn} | ✅ |")
-        fb2_result = "→ Accumulation"
-    else:
-        rows.append(f"| 从区间最低价反弹 (→ Markup 分支) | {_up_cond} | "
-                    f"{_c_fb2_up} | ⬜ 未走 |")
-        rows.append(f"| 真跌势双向下 (→ Accumulation 分支) | {_dn_cond} | "
-                    f"{_c_fb2_dn} | ⬜ 未走 |")
-        fb2_result = "→ ?"
+    rows.append(f"| 60 {_u}已从低点启动 (入口) | rally_60 > {RALLY_START_MIN_PCT:g}% | {f"`{_c_rally60}` → = {_rally60:+.2f}% (需 >{RALLY_START_MIN_PCT:g})"} | {_yn(fb2_entry_ok)} |")
+    # 2026-11-24: 方向口径统一成 rally 后, fallback2 **只剩「上涨 → Markup」一个出口**;
+    #   原来的「跌势 → Accumulation」分支恒假 (rally 恒 ≥ 0) → 已删 (死代码)。
+    #   所以不再需要「互斥分支只渲染实际走的那个」的写法。
+    _up_cond = f"rally_60 > {RALLY_START_MIN_PCT:g} 且 rally_30 > {RALLY_START_MIN_PCT:g}"
+    rows.append(f"| **从区间最低价启动** (→ Markup) | {_up_cond} | "
+                f"{_c_fb2_up} | {'✅' if fb2_trend_up else '⬜ 未走'} |")
+    fb2_result = "→ Markup" if fb2_trend_up else "→ ?"
     rows.append(f"| **Fallback2 判定** | 入口 + 方向 | `{fb2_result}` | {_yn(fb2_entry)} |")
     rows.append("")
-    rows.append("> ℹ️ 表中「⬜ 未走」= 该互斥分支不成立 (不是『条件没过』); "
+    rows.append("> ℹ️ 「⬜ 未走」= 该分支不成立 (不是『条件没过』); "
                "**Fallback2 判定** 那行才是最终结论。")
     rows.append("")
-    rows.append("> 📖 **rally 口径** (2026-11-24): 上涨分支的基准是**区间内最低收盘价**, "
-               "不是「固定起点前收盘价」→ 表达「从最近这个低点反弹了多少」, 更贴近威科夫"
-               "「从底部启动」的语义; 跌势分支仍用 slope_60 / trend_30 (rally 恒 ≥ 0, 表达不了跌)。")
+    rows.append("> 📖 **rally 口径** (2026-11-24): 方向判定**全部**以「区间内最低收盘价」为基准, "
+               "不再用「固定起点前收盘价」(slope_60 / trend_30) —— 两套口径会打架, "
+               "导致同一只票在相邻两根 K 线上从 Markup 翻成 Accumulation "
+               "(真实案例: 600885 宏发股份 20261105, 收盘 +1.49% 却 M→A)。")
     rows.append("")
     if fb2_entry and fb2_trend_up:
         rows.append(f"> ✅ **本次阶段判定走的是 Fallback 2** (兜底路径): 有威科夫 sub-event + "
-                    f"60 {_u}从区间最低收盘价反弹 >{FB2_SLOPE_ABS_MIN:g}% + 30 {_u}同口径 >{FB2_TREND_ABS_MIN:g}%。")
+                    f"60 {_u}从区间最低收盘价启动 >{RALLY_START_MIN_PCT:g}% + 30 {_u}同口径 >{RALLY_START_MIN_PCT:g}%。")
         rows.append("")
 
     # Distribution 派发条件
