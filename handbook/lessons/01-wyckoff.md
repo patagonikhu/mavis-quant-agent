@@ -766,3 +766,64 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_stage_snapshot --compare /
 **apply when:** 动 `UPTREND_DEV_MA200_MIN` / `MA50_MA200_TOLERANCE` / `FB1_TREND30_MIN` /
 `MARKUP_ANGLE_MIN` 任何一个之后, 必须跑 `python -m tools.batch.wyckoff_a2m_scan` 比对**命中集**
 (不只是命中数), 并刷新 `docs/` (否则报告里的门槛文本与生产口径不一致)。
+
+---
+
+### rally 口径: fallback2 上涨分支改用「从区间最低收盘价起算」 (2026-11-24, 用户提出)
+
+**问题现场**: 600885 宏发股份 20261104 当根判成 `'?'` (fb2_base_unresolved),
+但同一只票 11-03 判 Accumulation / 11-05 判 Accumulation —— 夹在中间的 11-04 反而落空。
+根因: fallback2 上涨分支要 `slope_60 > 5 且 trend_30 > 5`, 而当天
+`slope_60 = -9.23` / `trend_30 = -4.88` (差 0.12 没到 5) → 两个出口都不成立 → 落 `'?'`。
+
+**根因是基准选错了**: `slope_60` / `trend_30` 的基准是「**固定起点前收盘价**」
+(`closes[i-60]` / `closes[i-31]`)。起点若恰在区间高点, 起点之后的回落会把涨幅**吃掉** ——
+明明从低点已经涨了 13.6%, 却算成 -4.88%。
+
+**改法 (用户拍板方案 A, 最小改动)**:
+| 项 | 旧 | 新 |
+|---|---|---|
+| 指标 | `slope_60` / `trend_30` | **新增** `rally_60` / `rally_30` |
+| 基准 | 固定起点前收盘价 | **区间内最低收盘价** (`rolling_min`) |
+| 公式 | `(p/closes[i-60]-1)*100` | `(p/min(closes[i-59..i])-1)*100` |
+| 用在哪 | fallback2 上涨分支 | fallback2 上涨分支 (其余 4 处口径**一字不动**) |
+
+⚠️ **rally 恒 ≥ 0, 表达不了「跌」** → 所以:
+- 只替换**上涨**分支; 跌势分支 (`slope_60 < -5 且 trend_30 < -5`) 仍用旧口径;
+- `is_uptrend` / `fallback1` / `weak_A` **一字不动** —— 原地替换会让
+  `is_uptrend` (slope>0) / `fallback1` (trend>-5) / `weak_A` (|slope|<8) 变恒真或语义反转。
+- 入口 `_fb2_base` 仍看 `|slope_60| > 5` → 顺带把 i<60 的 warm-up 区挡在外面。
+
+**实现**: `kline_arrays.build_kline_features` 新增 `rolling_min(closes, 60/30)` (O(n) 单调双端队列,
+现成的 `rolling_min` 直接用, 边际成本 +8.8%); `stage_factor._extract_base` 取值;
+`_resolve_stage` 上涨分支换 `rally_60` / `rally_30`。
+
+**实测 (全市场 5652 只有效, 当根)**:
+| 项 | 旧口径 | 新口径 (rally) |
+|---|---|---|
+| 当根 Markup | 372 | **586** (+214) |
+| 当根落空 `'?'` | 169 | **56** (-113) |
+| 当根 Accumulation | 5109 | **5008** (-101) |
+| 变化路径 | — | 113 只 `'?'→Markup` + 101 只 `Accumulation→Markup` |
+| **A→M 命中集** | 12 (strict 6 / loose 6) | **15** (strict 4 / loose 11) |
+
+**又一次「命中集非单调」**: 新增 214 只当根 Markup, 但 A→M 命中只 +3 ——
+**V13 的「M 占比 < 10%」** 把提前进 M 的票踢掉了 (600885 宏发股份 / 600619 海立股份 /
+000729 燕京啤酒 本次掉出命中集)。
+
+**渲染侧同步 (不改就会出现「报告说的不是代码判的」)**:
+- `FB2_SLOPE_ABS_MIN` / `FB2_TREND_ABS_MIN` 从 `stage_factor.py` **下沉到 helpers.py**
+  (跟 `FB1_TREND30_MIN` / `MARKUP_ANGLE_MIN` 同处) —— 渲染器要引用同一常量, 不写死字面量;
+- `factor_values` 新增 `rally_60` / `rally_30` (渲染器只读不算, 规则下沉);
+- 渲染器的「Fallback 路径 2」表: 上涨分支行改成 rally 口径 + 代入值 (区间最低收盘价),
+  `_CH_LABEL["fallback2_markup"]` 标签同步。
+
+**⚠️ 遗留语义疑点 (未处理, 留待讨论)**: rally 只看「从低点反弹了多少」, 不看**跌得多狠**。
+实测 `601579.SH` 当天 `trend_30 = -47.06%` (一个月腰斩) 但 `rally_30 = +5.5%` → 判成 Markup。
+这是「接飞刀」不是「主升浪」。若要修, 得给 rally 加**下限** (比如 trend_30 不低于 -20% 才算上涨分支),
+但那会动 fallback2 的判定 → 必须先实测 A→M 命中集变化, 别拍脑袋。
+
+**apply when:** 动 `fallback2` 上涨分支 / `rally_60` / `rally_30` / `FB2_*` 阈值之后 ——
+① 跑 `python -m tools.batch.wyckoff_a2m_scan` 比对**命中集** (不只是命中数);
+② 跑 3 只详报 + 逐字节 diff (1 只走 rally 分支 / 1 只不走 / 1 只边界);
+③ 刷新 `docs/` (否则报告里的口径文本与生产不一致)。

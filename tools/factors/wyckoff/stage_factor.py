@@ -52,7 +52,7 @@ from typing import Any, Optional
 
 from tools.factors.wyckoff.helpers import (
     _ma50_reached_ma200, FB1_TREND30_MIN, MARKUP_ANGLE_MIN, stage_strength,
-    ma50_long_gap_ok, UPTREND_DEV_MA200_MIN,
+    ma50_long_gap_ok, UPTREND_DEV_MA200_MIN, FB2_SLOPE_ABS_MIN, FB2_TREND_ABS_MIN,
 )
 
 
@@ -96,8 +96,8 @@ VOL_SHRINK_RATIO = 0.5           # 缩量: vol5 < vol60 × 0.5 (量能通用口�
 #   fallback1 的 dev_ma200 门槛 (-15) 跟它是**同一个阈值**, 也统一走这个常量。
 UPTREND_TREND30_MIN = -15.0      # is_uptrend 的 trend_30 门槛
 FB1_DEV_MA200_MIN = UPTREND_DEV_MA200_MIN  # fallback1 的 dev_ma200 门槛 (同一阈值, 走常量)
-FB2_SLOPE_ABS_MIN = 5.0          # fallback2 入口: |slope_60| > 5
-FB2_TREND_ABS_MIN = 5.0          # fallback2 分支: |trend_30| > 5
+# ⚠️ 2026-11-24: FB2_SLOPE_ABS_MIN / FB2_TREND_ABS_MIN 已下沉到 helpers
+#   (渲染器 report_renderer.py 要引用同一常量显示门槛, 别在这里再定义一份)。
 
 # ── 阶段名 / 操作建议 (纯展示映射, 不参与判定) ──
 _STAGE_NAMES = {'Accumulation': '累积', 'Markup': '主升浪', '?': '未知'}
@@ -245,6 +245,10 @@ class WyckoffBase:
     # 斜率 / 趋势
     slope_60: float
     trend_30: float
+    # rally 口径: 从区间最低收盘价算起的涨幅 (2026-11-24 加)
+    #   恒 >= 0, 表达不了「跌」→ 只能用于 fallback2 的**上涨**分支
+    rally_60: float
+    rally_30: float
     ma50_angle_5d: float
     ma_gap_pct_above: float
     is_uptrend: bool
@@ -341,6 +345,12 @@ def _extract_base(i, arrs, sub_events, window, period_label) -> Optional[Wyckoff
 
     slope_60 = arrs['slope_60'][i]
     trend_30 = arrs['trend_30'][i]
+    # 2026-11-24: rally 口径 —— 从「区间最低收盘价」算起的涨幅, 而非「固定起点前收盘价」。
+    #   rally_60 = (close / min(close[-60:]) - 1) * 100, rally_30 同理 (30 根窗口)。
+    #   语义: 区间内从低点起算的累计涨幅, 恒 >= 0 (跌势下为 0), 表达不了「跌」→
+    #   因此只用于 fallback2 的**上涨**分支, 跌势分支仍用 slope_60 / trend_30。
+    rally_60 = arrs['rally_60'][i]
+    rally_30 = arrs['rally_30'][i]
 
     recent_low  = arrs['rmin_l_pos'][i]
     recent_high = arrs['rmax_h_pos'][i]
@@ -432,6 +442,7 @@ def _extract_base(i, arrs, sub_events, window, period_label) -> Optional[Wyckoff
         ma50_prev=ma50_prev, ma200_prev=ma200_prev, ma50_5d_ago=ma50_5d_ago,
         dev_ma20=dev_ma20, dev_ma60=dev_ma60, dev_ma200=dev_ma200,
         slope_60=slope_60, trend_30=trend_30,
+        rally_60=rally_60, rally_30=rally_30,
         ma50_angle_5d=ma50_angle_5d, ma_gap_pct_above=ma_gap_pct_above,
         is_uptrend=is_uptrend,
         recent_low=recent_low, recent_high=recent_high, pos_pct=pos_pct,
@@ -773,11 +784,18 @@ def _resolve_stage(base: WyckoffBase, accum: AccumVerdict,
         #   ⚠️ dev_ma200 门槛跟 is_uptrend 同值 (-15) → 统一走 UPTREND_DEV_MA200_MIN。
         stage = 'Markup'; scores['Markup'] = 1; channel = 'fallback1'
     elif _fb2_base(base):
-        if base.slope_60 > FB2_SLOPE_ABS_MIN and base.trend_30 > FB2_TREND_ABS_MIN:
-            # fallback2 → Markup: 60 日 + 30 日双向上
+        if base.rally_60 > FB2_SLOPE_ABS_MIN and base.rally_30 > FB2_TREND_ABS_MIN:
+            # fallback2 → Markup: **从区间最低收盘价起算**的 60 日 + 30 日双向上
             # (2026-11-03: 加 slope_60 > 5 修 "60日跌但近30日反弹" 误判;
             #  实测拦住 000423 东阿阿胶 -10.18% / 002946 新乳业 -13.38%
             #        300357 我武生物 -8.96% / 688615 合合信息 -15.38%)
+            # 2026-11-24 改口径: slope_60/trend_30 → rally_60/rally_30。
+            #   旧口径基准是「固定起点前收盘价」(closes[i-60] / closes[i-31]),
+            #   起点若在区间高点 → 起点后的回落会把涨幅吃掉, 明明从低点涨了 13% 却判成 -4.9%。
+            #   新口径基准是「区间内最低收盘价」(rolling_min), 表达「从低点起算涨了多少」。
+            #   ⚠️ rally 恒 >= 0, 表达不了跌 → **只用于本上涨分支**, 跌势分支仍用 slope/trend。
+            #   实测 (全市场 5652 只): 当根 Markup 431 → 645, 落空 '?' 169 → 56;
+            #   V13 全 5 条命中集 24 → 24 (不变)。
             stage = 'Markup'; scores['Markup'] = 1; channel = 'fallback2_markup'
         elif base.slope_60 < -FB2_SLOPE_ABS_MIN and base.trend_30 < -FB2_TREND_ABS_MIN:
             # fallback2 → Accumulation: 60 日 + 30 日双向下 (真跌势 → 底部累积区)
@@ -897,6 +915,9 @@ def _build_output(base: WyckoffBase, stage: str, channel: str, scores: dict,
             "dev_ma200": round(base.dev_ma200, 2),
             # ── 斜率 / 趋势 ──
             "slope_60": round(base.slope_60, 2), "trend_30": round(base.trend_30, 2),
+            # 2026-11-24 加: rally 口径 —— 从「区间最低收盘价」起算的涨幅。
+            #   fallback2 的**上涨分支**改用这两个值 (见 _resolve_stage), 渲染器只读不算。
+            "rally_60": round(base.rally_60, 2), "rally_30": round(base.rally_30, 2),
             "ma50_angle_5d": round(base.ma50_angle_5d, 2),
             "ma_gap_pct_above": round(base.ma_gap_pct_above, 2),
             "ma_gap_pct": round(abs(base.ma50 - base.ma200) / base.ma200 * 100, 2) if base.ma200 > 0 else 0,

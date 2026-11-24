@@ -153,6 +153,25 @@ def build_kline_features(closes, highs, lows, vols, window=250, pos_lookback=60)
         for i in range(n)
     ]
 
+    # 2026-11-24 加: rally 口径 —— 从**区间最低收盘价**算起的涨幅。
+    #   slope_60 / trend_30 用「固定起点的前收盘价」做基准, 基准会随行情漂移
+    #   (起点恰是阶段高点 → 系统性偏低; 起点恰是坑 → 系统性偏高)。
+    #   rally 口径用「区间最低收盘价」做基准, 语义 = 「从最近这个低点反弹了多少」,
+    #   更贴合威科夫「从底部启动」的意思 (2026-11-24 用户提出, 600885 在 20261104
+    #   就是因为固定起点基准把当根判成了未知, 改 rally 后判成主升浪)。
+    #   ⚠️ rally 恒 >= 0 —— 表达不了「跌」, 所以 fallback2 的**跌势分支仍用
+    #      slope_60 / trend_30**, 只有上涨分支改用 rally (见 stage_factor.py)。
+    rmin_close_60 = rolling_min(closes, 60)
+    rmin_close_30 = rolling_min(closes, 30)
+    rally_60_arr = [
+        (closes[i] / rmin_close_60[i] - 1) * 100 if rmin_close_60[i] > 0 else 0.0
+        for i in range(n)
+    ]
+    rally_30_arr = [
+        (closes[i] / rmin_close_30[i] - 1) * 100 if rmin_close_30[i] > 0 else 0.0
+        for i in range(n)
+    ]
+
     ma60_arr = sliding_ma(closes, 60)
 
     return {
@@ -182,6 +201,9 @@ def build_kline_features(closes, highs, lows, vols, window=250, pos_lookback=60)
         # 斜率 / 趋势
         'slope_60': slope_60_arr,
         'trend_30': trend_30_arr,
+        # rally 口径 (从区间最低收盘价算起的涨幅) — fallback2 上涨分支专用
+        'rally_60': rally_60_arr,
+        'rally_30': rally_30_arr,
 
         # 量比参考（前缀和派生，O(1) 查询）
         'vol_ref_120_20': [_range_mean(i, 120, 20) for i in range(n)],

@@ -46,6 +46,10 @@ def _mk_arrs(n=260, close=10.0, ma200_true=None, ma_window=None):
         'ma_window': [ma_window] * n,
         'slope_60': [0.0] * n,
         'trend_30': [0.0] * n,
+        # 2026-11-24 加: rally 口径 (从区间最低收盘价起算的涨幅) ——
+        #   fallback2 的**上涨分支**改用这两个值, 跌势分支仍用 slope_60 / trend_30。
+        'rally_60': [0.0] * n,
+        'rally_30': [0.0] * n,
         'rmin_l_pos': [close * 0.8] * n,
         'rmax_h_pos': [close * 1.2] * n,
         'vol5': [1000.0] * n,
@@ -71,6 +75,7 @@ def _base(arrs=None, i=200, sub_events=None, **over):
         ma50_prev=10.0, ma200_prev=11.0, ma50_5d_ago=10.0,
         dev_ma20=0.0, dev_ma60=0.0, dev_ma200=0.0,
         slope_60=0.0, trend_30=0.0,
+        rally_60=0.0, rally_30=0.0,
         ma50_angle_5d=0.0, ma_gap_pct_above=0.0, is_uptrend=False,
         recent_low=8.0, recent_high=12.0, pos_pct=50.0,
         golden_cross_recent=False, above_ma200=False, above_ma200_sustained=False,
@@ -303,6 +308,45 @@ def test_resolve_stage_fallback2_accum_branch_is_reachable():
     assert stage == 'Accumulation'
     assert channel == 'fallback2_accum'
     assert scores['Accumulation'] == 1
+
+
+def test_resolve_stage_fallback2_markup_uses_rally_not_slope():
+    """2026-11-24: fallback2 的**上涨分支**改用 rally 口径 (从区间最低收盘价起算)。
+
+    旧口径 (slope_60>5 且 trend_30>5) 在这种票上判不出来:
+      slope_60 = -9.2 (固定起点前收盘价是 60 天前的高位 → 起点后的回落把涨幅吃掉)
+      trend_30 = -4.9 (差 0.1 没到 -5)
+      rally_60 = +13.6 (从 60 日最低收盘价起算) → 判 Markup
+    (真实案例: 600885 宏发股份 20261104)
+    """
+    a, m, d = _verdicts()
+    b = _base(slope_60=-9.2, trend_30=-4.9, rally_60=13.6, rally_30=6.1,
+              sub_events={'SOS'})
+    stage, channel, scores = _resolve_stage(b, a, m, d)
+    assert stage == 'Markup'
+    assert channel == 'fallback2_markup'
+    assert scores['Markup'] == 1
+
+
+def test_resolve_stage_fallback2_markup_still_needs_rally_both_sides():
+    """rally_30 不够 → 上涨分支不成立, 且不误落到跌势分支 → stage '?'"""
+    a, m, d = _verdicts()
+    b = _base(slope_60=-9.2, trend_30=-4.9, rally_60=13.6, rally_30=2.0,
+              sub_events={'SOS'})
+    stage, channel, _ = _resolve_stage(b, a, m, d)
+    assert stage == '?'
+    assert channel == 'fb2_base_unresolved'
+
+
+def test_resolve_stage_fallback2_accum_branch_ignores_rally():
+    """跌势分支仍用 slope_60 / trend_30 —— rally 恒 >= 0, 表达不了跌"""
+    a, m, d = _verdicts()
+    b = _base(slope_60=-8.0, trend_30=-8.0, rally_60=20.0, rally_30=15.0,
+              sub_events={'Spring'})
+    stage, channel, _ = _resolve_stage(b, a, m, d)
+    # rally 够大 → 先命中上涨分支 (if/elif 顺序), 不是跌势分支
+    assert stage == 'Markup'
+    assert channel == 'fallback2_markup'
 
 
 def test_resolve_stage_unknown_when_nothing_matches():
