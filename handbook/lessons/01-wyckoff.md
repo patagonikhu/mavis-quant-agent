@@ -1015,5 +1015,13 @@ B 按「超出平衡线」看着最好, 但**均收益是最终裁判** (它把�
 **铁律: 止盈目标放大时, `partial_take_profit` / `trailing_activate` / `observe_activate`
 必须按同比例放大** —— 否则策略实际退化成「赚 2% 就跑」, 止盈设得再高也没用。
 
+**✅ 2026-11-25 用户拍板: C 组已固化为 `batch_backtest.py` 的默认参数**
+(target 10 / stop 5 / trailing-activate 5 / partial-take-profit 5 / observe-activate 5;
+`partial-size 0.5` + `trailing-drawdown 0.5` + `observe-exit ma_break` 不变)。
+固化后**不带 flag 重跑全量回测, 与显式传参的 C 组逐项一致**:
+39,042 笔 | 胜率 52.3% | 均收益 +0.46% | 中位 +2.50% | 平均盈/亏 +5.25%/-4.79% | 持有 6.8 天。
+⚠️ `backtest_blowout.py` (业绩暴增季报, 另一套信号) **未改** ——
+它调模拟器时**没传**三个小止盈参数 (只有固定止盈止损), 只改 target/stop 会变成 B 组那种假胜率。
+
 
 

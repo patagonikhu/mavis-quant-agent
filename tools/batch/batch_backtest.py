@@ -1,19 +1,26 @@
 """
 batch_backtest.py — 信号回测引擎 (SQLite 缓存版)
 
-缓存优先:
+缓存优先 (2026-11-25 更正: 回测**只读** cache, 不重算不写):
   1. 查 SQLite → 命中则直接读
-  2. 缺失则 AnalysisEngine.analyze_history → 写 SQLite
+  2. 缺失的日期**不补算** → 想要全量数据先跑: tools.storage.sync --cache
+  ⚠️ cache 只存 wy_stage, 过期判据是 kline_hash → **改判定口径后 cache 不会自动失效**,
+     必须 warmup_cache(full=True) 重建, 否则回测测的是旧口径。
 
-交易口径 (2026-11-19 用户拍板, 全项目回测统一, 见 tools/analysis/trade_simulator.py):
+交易口径 (2026-11-19 用户拍板; 2026-11-25 用户拍板调参, 见 tools/analysis/trade_simulator.py):
   - 入场后 N 个交易日内, 盘中最高价触及 +止盈% → 止盈成交
   - 入场后 N 个交易日内, 盘中最低价触及 -止损% → 止损成交
   - 浮盈峰值达 +激活% 后转保护模式: 保护价 = 入场价 × (1 + 峰值浮盈 × 回撤比例)
     盘中最低价跌破保护价 → 移动止损成交 (锁住浮盈)
+  - 浮盈达 +分批止盈% → 先卖一半落袋, 剩余仓位止损上移到成本价 (保本)
+  - 浮盈达 +观察激活% → 次日起看「苗头不对」(收盘价判定), 满足就走
   - 都未触及 → 第 N 个交易日收盘价平仓 (到期)
   - 同日双触 → 保守按止损
   - 胜率 = 实际盈亏 > 0 的比例
   ⛔ 不用「未来 N 天最高涨幅」当收益 (先跌 20% 再涨 50% 拿不到 +50%)
+  ⚠️ 止盈/止损与三个「小止盈」参数必须**同比例** —— 只放大止盈而小止盈不动,
+     策略会退化成「赚 2% 就跑」(实测: 止盈 +10% + 小止盈仍 2% → 胜率虚高到 71.4%
+     但均收益从 +0.28% 掉到 +0.20%)。2026-11-25 用户拍板: 三者一起放到 5%。
 
 样本口径 (2026-11-19 用户拍板): **只测行业龙头** (SW2021 L3)
   - --industry-leader-rank 3 (默认): 总市值名次 AND 流通市值名次 都 ≤ 3
@@ -28,11 +35,11 @@ batch_backtest.py — 信号回测引擎 (SQLite 缓存版)
       strict: 前一交易日 = Accumulation 且当日 = Markup
     (--transition 与 --signal 互斥; --first-transition-only 每票只取第一次转变)
 
-用法:
-  python tools/batch/batch_backtest.py --signal Accumulation --days 20 --target 5 --stop 3
+用法 (默认值即 C 组口径, 2026-11-25 用户拍板):
+  python tools/batch/batch_backtest.py --signal Accumulation --days 20
   python tools/batch/batch_backtest.py --signal Markup --signal Distribution --days 20
   python tools/batch/batch_backtest.py --signal Accumulation --all --industry-leader-pctile 10
-  python tools/batch/batch_backtest.py --transition loose --all --days 20 --target 5 --stop 3
+  python tools/batch/batch_backtest.py --transition loose --all --days 20
 
 可用信号 (2026-11-09): Accumulation / Markup / Distribution / Markdown (走 wy_stage 列)
 已下线: 子事件 (Spring/LPS/EVR/SOS/...) 与 boll: / bbw: 前缀 (缓存列已删, 传入即报错)
@@ -56,19 +63,21 @@ ap.add_argument("--transition", choices=["loose", "strict"], default=None,
 ap.add_argument("--first-transition-only", action="store_true",
                 help="每只票只取**第一次** A→M 转变 (其余转变不回测)")
 ap.add_argument("--days", type=int, default=20, help="最长持有交易日 (默认20)")
-ap.add_argument("--target", type=float, default=5.0, help="止盈%% (默认5%%)")
-ap.add_argument("--stop", type=float, default=3.0, help="止损%% (默认3%%)")
-ap.add_argument("--trailing-activate", type=float, default=0.0,
+ap.add_argument("--target", type=float, default=10.0,
+                help="止盈%% (默认10%%; 与三个小止盈参数同比例, 见文件头「交易口径」)")
+ap.add_argument("--stop", type=float, default=5.0,
+                help="止损%% (默认5%%; 同上)")
+ap.add_argument("--trailing-activate", type=float, default=5.0,
                 help="移动止损激活阈值%%: 浮盈峰值达该值后进入保护模式 "
-                     "(0=不启用, 只用固定止损)")
+                     "(默认5%%; 0=不启用, 只用固定止损)")
 ap.add_argument("--trailing-drawdown", type=float, default=0.5,
                 help="移动止损回撤比例: 从浮盈峰值回撤多少就卖 (0.5=回撤一半)")
-ap.add_argument("--partial-take-profit", type=float, default=0.0,
-                help="分批止盈触发值%%: 浮盈达该值先卖一部分 (0=不启用)")
+ap.add_argument("--partial-take-profit", type=float, default=5.0,
+                help="分批止盈触发值%%: 浮盈达该值先卖一部分 (默认5%%; 0=不启用)")
 ap.add_argument("--partial-size", type=float, default=0.5,
                 help="分批止盈时卖出多少比例 (0.5=卖一半; 剩余仓位止损移到成本价)")
-ap.add_argument("--observe-activate", type=float, default=0.0,
-                help="观察期激活值%%: 浮盈达该值后**次日**起看「苗头不对」(0=不启用)")
+ap.add_argument("--observe-activate", type=float, default=5.0,
+                help="观察期激活值%%: 浮盈达该值后**次日**起看「苗头不对」(默认5%%; 0=不启用)")
 ap.add_argument("--observe-exit", choices=["ma_break", "down_day", "breakeven"],
                 default="ma_break",
                 help="「苗头不对」的判定 (按收盘价): ma_break=跌破MA5 / down_day=连涨中断 / "

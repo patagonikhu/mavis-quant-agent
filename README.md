@@ -34,8 +34,8 @@
 /t-analyze --all              # 全 watchlist + 写 docs/{portfolio,watchlist,blowout}/analyze-*.md
 
 # 信号回测（走 analysis_cache 缓存，命中行 0.5s 出结果）
-# 口径: 次日开盘入场, ≤20 个交易日内 +5% 止盈 / -3% 止损, 胜率 = 实际盈亏>0
-/t-backtest --signal Accumulation --days 20 --target 5 --stop 3 --portfolio
+# 口径: 次日开盘入场, ≤20 个交易日内 +10% 止盈 / -5% 止损 (小止盈/移动止损/观察期同为 5%)
+/t-backtest --signal Accumulation --days 20 --portfolio
 /t-backtest --signal Markup --signal Distribution   # 组合信号 (AND)
 
 # 缓存预热（10 分钟断点续跑，多次跑逐步覆盖 5 年）
