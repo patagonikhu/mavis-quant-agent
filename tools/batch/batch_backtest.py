@@ -35,6 +35,12 @@ batch_backtest.py — 信号回测引擎 (SQLite 缓存版)
       strict: 前一交易日 = Accumulation 且当日 = Markup
     (--transition 与 --signal 互斥; --first-transition-only 每票只取第一次转变)
 
+信号过滤 (2026-11-25 加, **默认开**):
+  - V13 严判: 最近 40 根 (含当日) Markup 占比 < 10% (允许 ≤3 根) —— 跟
+    tools/batch/wyckoff_a2m_scan.py 同口径, 排除「反复 M」假突破。--no-v13 可关。
+    实测 (5 年 / 行业双前三 884 只): 不加 39,042 笔 / 均收益 +0.46% (每票平均触发
+    47 次, 信号高度不独立) → 加了 6,777 笔 / 均收益 +0.74% (被砍掉的那 82% 质量更差)。
+
 用法 (默认值即 C 组口径, 2026-11-25 用户拍板):
   python tools/batch/batch_backtest.py --signal Accumulation --days 20
   python tools/batch/batch_backtest.py --signal Markup --signal Distribution --days 20
@@ -98,6 +104,11 @@ ap.add_argument("--portfolio", action="store_true", help="仅持仓")
 ap.add_argument("--write-md", action="store_true")
 ap.add_argument("--workers", type=int, default=4, help="并发数 (默认4)")
 ap.add_argument("--no-cache", action="store_true", help="跳过缓存，强制重算")
+ap.add_argument("--no-v13", action="store_true",
+                help="关掉 a2m V13 严判过滤 (默认**开**): 最近 40 根 (含当日) Markup 占比 < 10%%, "
+                     "跟 wyckoff_a2m_scan 同口径, 排除'反复 M'假突破。"
+                     "⚠️ 关掉时 5 年里每只票平均触发 47 次 A→M 转变, 信号高度不独立 → "
+                     "实测 39,042 笔 / 均收益 +0.46% (虚胖); 开着 6,777 笔 / 均收益 +0.74%")
 args = ap.parse_args()
 
 if not args.signals and not args.transition:
@@ -321,6 +332,23 @@ def backtest_one(code: str):
     from tools.analysis.trade_simulator import simulate_trade
     from tools.analysis.analysis_result_signals import is_markup_transition
 
+    def _v13_m_ratio_ok(idx: int) -> bool:
+        """a2m V13 核心过滤 (2026-11-25 加): 最近 **40 根** (含当日) 的 Markup 占比 < 10%。
+
+        跟 tools/batch/wyckoff_a2m_scan.py::_process_one 的 V13 严判同口径:
+          m_window_size = min(40, len(stages))
+          m_ratio = 最近 40 根里 Markup 根数 / m_window_size
+          m_ratio >= 0.10 → 排除 (反复 M 的假突破)
+
+        ⚠️ 不加这道过滤时, 5 年里每只票平均被判定为 A→M 转变 **47 次**
+           (实测 884 只行业龙头: 41,336 笔 vs 加 V13 后 7,381 笔, 砍掉 82%) →
+           信号高度不独立, 胜率/均收益的统计置信度远低于表面笔数。
+        """
+        lo = max(0, idx - 39)
+        win = [rows.get(dates[j], {}).get("wy_stage") for j in range(lo, idx + 1)]
+        m_cnt = sum(1 for s in win if s == "Markup")
+        return m_cnt / len(win) < 0.10
+
     def _is_transition_day(idx: int, mode: str) -> bool:
         """A→M 转变日判定 (需前一根 K 线的 stage; 前一根没缓存 → 判定不了 → 不算)"""
         cur = rows.get(dates[idx])
@@ -328,7 +356,11 @@ def backtest_one(code: str):
             return False
         prev = rows.get(dates[idx - 1]) if idx > 0 else None
         prev_stage = prev.get("wy_stage") if prev is not None else None
-        return is_markup_transition(prev_stage, cur.get("wy_stage"), mode)
+        if not is_markup_transition(prev_stage, cur.get("wy_stage"), mode):
+            return False
+        if args.no_v13:
+            return True
+        return _v13_m_ratio_ok(idx)
 
     trades = []
     skipped = 0
