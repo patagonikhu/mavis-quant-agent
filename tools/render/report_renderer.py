@@ -342,7 +342,7 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
         "main_strict": "主路径强信号 (金叉 + 持续 MA200 上方 + MA gap > 0.5% + 上升趋势)",
         "main_weak": "主路径弱信号 (价格在 MA200 上方 + MA gap > 0.5% + 上升趋势)",
         "main_extra": "主路径加分线 (MA20 偏离 > 5% + 价格位置 > 60% + 上升趋势)",
-        "fallback1": f"fallback1 (4 项软条件: rally_60>{_start_min:g}% + rally_30>{_start_min:g}% + dev_ma200>-15% + MA50 够到 MA200)",
+        "fallback1": f"fallback1 (4 项软条件: rally_60>{_start_min:g}% + rally_30>{_start_min:g}% + dev_ma200>{UPTREND_DEV_MA200_MIN:g}% + MA50 够到 MA200)",
         "fallback2_markup": f"fallback2 → Markup (sub-event + 60{_u}从区间最低收盘价反弹 >{_start_min:g}% + 30{_u}同口径 >{_start_min:g}%)",
     }
 
@@ -835,7 +835,9 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
     rows.append(f"| 60 {_u}已从低点启动 | rally_60 > {_start_min:g}% | {f"`{_c_rally60}` → = {_rally60:+.2f}% (需 >{_start_min:g})"} | {_yn(_rally60 > _start_min)} |")
     # MA250 偏离 — fallback1 代码用的就是 window(250) 均线 (stage_factor.py::_extract_base 的 ma200),
     #   不是真 MA200 → 标签必须写 MA250, 否则跟 Markup 段的真 MA200 混淆。
-    rows.append(f"| MA250 偏离不深 | dev_ma200 > -15% | `(p/ma250-1)*100 = ({p:.2f}/{ma200:.2f}-1)*100 = {dev_ma200:+.2f}%` | {_yn(dev_ma200 > -15)} |")
+    # ⚠️ 2026-11-25: 门槛改读 helpers.UPTREND_DEV_MA200_MIN (=-12, 由 MA200_TOLERANCE_PCT 派生),
+    #   别再写死 -15 字面量 —— 写死就会出现「报告写的门槛跟代码实际用的不是同一个」。
+    rows.append(f"| MA250 偏离不深 | dev_ma200 > {UPTREND_DEV_MA200_MIN:g}% | `(p/ma250-1)*100 = ({p:.2f}/{ma200:.2f}-1)*100 = {dev_ma200:+.2f}%` | {_yn(dev_ma200 > UPTREND_DEV_MA200_MIN)} |")
     # MA50 接近 MA250 — 阈值必须用 MA50_MA200_TOLERANCE (代码实际用的值),
     #   不能写死 0.95 (容差调参后展示会跟代码对不上)
     _ma50_thr = ma50_reached_threshold(ma200)
@@ -843,7 +845,7 @@ def _wy_criteria_md(stage: str, accum_d: dict, markup_d: dict, dist_d: dict, sco
                 f"`{ma50:.2f} ≥ {ma200:.2f} × {MA50_MA200_TOLERANCE} = {_ma50_thr:.2f}` | {_yn(_ma50_ma200_ok)} |")
     rows.append(f"| 30 {_u}已从低点启动 | rally_30 > {_start_min:g}% | {f"`{_c_rally30}` → = {_rally30:+.2f}% (需 >{_start_min:g})"} | {_yn(_rally30 > _start_min)} |")
     fb_pass = (_rally60 > _start_min and _rally30 > _start_min
-               and dev_ma200 > -15 and _ma50_ma200_ok)
+               and dev_ma200 > UPTREND_DEV_MA200_MIN and _ma50_ma200_ok)
     rows.append(f"| **Fallback 触发** | 4 项全满足 | — | {_yn(fb_pass)} |")
     rows.append("")
     rows.append("> 📖 **Fallback 设计哲学**: 严格金叉漏检『已走强但金叉未完成』的票(主力压住空头但 MA50 还没破 MA200), "

@@ -116,16 +116,16 @@ def test_extract_base_returns_none_out_of_range():
 
 
 def test_is_uptrend_uses_shared_dev_ma200_constant():
-    """is_uptrend 的 dev_ma200 门槛必须走 helpers.UPTREND_DEV_MA200_MIN (-15)"""
+    """is_uptrend 的 dev_ma200 门槛必须走 helpers.UPTREND_DEV_MA200_MIN (-12)"""
     arrs = _mk_arrs()
     # 2026-11-24: 方向口径统一成 rally (从区间最低收盘价起算), 门槛 RALLY_START_MIN_PCT = 5
     arrs['rally_60'] = [8.0] * 260
     arrs['rally_30'] = [8.0] * 260
 
-    # 乖离 -12% → 高于门槛 → is_uptrend 成立
-    arrs['ma_window'] = [10.0 / (1 - 0.12)] * 260
+    # 乖离 -10% → 高于门槛 (-12) → is_uptrend 成立
+    arrs['ma_window'] = [10.0 / (1 - 0.10)] * 260
     b = _extract_base(200, arrs, set(), 250, 'daily')
-    assert b.dev_ma200 == pytest.approx(-12.0, abs=0.01)
+    assert b.dev_ma200 == pytest.approx(-10.0, abs=0.01)
     assert b.is_uptrend is True
 
     # 乖离 -20% → 低于门槛 → 不成立
@@ -134,7 +134,21 @@ def test_is_uptrend_uses_shared_dev_ma200_constant():
     assert b.dev_ma200 == pytest.approx(-20.0, abs=0.01)
     assert b.is_uptrend is False
 
-    assert UPTREND_DEV_MA200_MIN == -15.0
+    assert UPTREND_DEV_MA200_MIN == -12.0
+
+
+def test_ma200_tolerance_pct_is_single_source():
+    """2026-11-25: MA200 容忍度统一成一个变量 —— dev_ma200 门槛跟 MA50 容差互为补数。
+
+    MA200_TOLERANCE_PCT = 12 → UPTREND_DEV_MA200_MIN = -12, MA50_MA200_TOLERANCE = 0.88
+    改一个数, 两条判定同步生效 (不用改两个地方)。
+    """
+    from tools.factors.wyckoff.helpers import (
+        MA200_TOLERANCE_PCT, MA50_MA200_TOLERANCE, UPTREND_DEV_MA200_MIN,
+    )
+    assert MA200_TOLERANCE_PCT == 12.0
+    assert UPTREND_DEV_MA200_MIN == -MA200_TOLERANCE_PCT
+    assert MA50_MA200_TOLERANCE == pytest.approx(1 - MA200_TOLERANCE_PCT / 100)
 
 
 # ---------------------------------------------------------------------------
