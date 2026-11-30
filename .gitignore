@@ -86,3 +86,6 @@ Untitled.canvas
 # safe_fs 原子写备份 (2026-11-02 加: atomic_write_json 写前备份, 不入库)
 *.bak-*
 .claude/skills/_shared/.DS_Store
+
+# MCode 原生 skill 根 (内含指向 .claude/skills 的软链, 绝对路径不入库)
+.minimax/
