@@ -102,6 +102,8 @@ WHITELIST_PATTERNS = [
 NETWORK_ALLOWED = {
     "tools/storage/sync.py": "唯一数据同步入口 (Tushare)",
     "tools/storage/sources/tushare.py": "Tushare 数据源 (sync.py 调用)",
+    "tools/storage/sources/sina.py": "新浪实时行情源 (尾盘选股实盘扫描调用)",
+    "tools/storage/late_session_scan.py": "尾盘选股实盘扫描入口 (L1 网络层, 跟 sync 同级)",
     "tools/batch/guardrail.py": "本守门员自己 (检查规则定义里有网络关键词, 正常)",
 }
 
