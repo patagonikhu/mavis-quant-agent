@@ -26,9 +26,11 @@ allowed-tools:
 bash tools/with_venv.sh python -m tools.storage.late_session_scan
 
 # 名单落盘留档 (data/cache/late_session_signals/YYYYMMDD.json)
+# ⚠️ 覆盖写: 当天已有留档会被冲掉 (例: 20261202.json 是 0.70 口径留的 7 只)
 bash tools/with_venv.sh python -m tools.storage.late_session_scan --save-signals
 
 # 放宽「在均价线上方时间占比」门槛 (默认 0.85; 0.70 实测多留几只)
+# ⚠️ 别为了"多几只"再跑一遍 —— 默认那次的候选表里就有占比列, 直接读
 bash tools/with_venv.sh python -m tools.storage.late_session_scan --min-above-average-ratio 0.70
 
 # 回测 (0 网络, 走本地 parquet)
@@ -73,10 +75,15 @@ bash tools/with_venv.sh python -m tools.batch.late_session_backtest --years 2 --
 - 新浪快照量 = **股**, 快照额 = **元**; 日均价 = 成交额/成交量 (两边同单位)
 - **昨收必须用快照自带 `fields[2]`** —— 盘中本地日线还没有今天收盘价, 用本地推算会错一天
 
-### 时机
+### 时机与数据口径
 
 - **14:30~15:00 跑才有盘中意义**; 盘后跑等于用收盘价 (已验证 14:55→收盘价差中位 0.000~0.012%, 几乎无损)
-- 本地日线要更新到 T-1 → **报告给用户跑 `/t-sync-data`**, 不要自己跑 sync
+- ⚠️ **回复里必须声明数据口径**: 盘中跑 = 实时快照价; 盘后跑 = **当日收盘价** (别让人误以为是实时价)
+- **本地日线新旧不用额外命令查** —— stdout 第一行就有:
+  `本地: stock_basic N 只 | 日线 N 行 (起始~最新)`; **最新日期 = 快照昨收日** 才算口径对齐
+  - 盘中跑: 本地最新 = T-1 ✅ (快照昨收 = T-1, 两边一致)
+  - 盘后跑: 本地最新 = 当日收盘 (快照昨收仍是 T-1, 但快照价是当日收盘价) —— **正常, 不是错**
+- 本地日线明显滞后 (最新日早于上一交易日) → **报告给用户跑 `/t-sync-data`**, 不要自己跑 sync
 
 ### ⚠️ 回测结论 = 负期望 (出名单 ≠ 能赚钱)
 
@@ -103,6 +110,7 @@ bash tools/with_venv.sh python -m tools.batch.late_session_backtest --years 2 --
 | **不把新浪数据落 `data/history/`** | 历史层只认 sync 落的 parquet; 名单只落 `data/cache/` |
 | **不直接 import sina.py 到业务层** | 网络只在 `tools/storage/` 两个白名单文件里 |
 | **不删历史名单 JSON** | `data/cache/late_session_signals/` 是复盘素材 |
+| **不覆盖已有留档** | `--save-signals` 是**覆盖写**: 当天已有留档会被冲掉 (例: 20261202.json 存的是 0.70 口径 7 只)。用户没明说就不加这个 flag |
 
 ## 📤 输出契约
 
@@ -114,14 +122,19 @@ bash tools/with_venv.sh python -m tools.batch.late_session_backtest --years 2 --
 - `--save-signals` 额外落 `data/cache/late_session_signals/YYYYMMDD.json`
 - 回测 (`--write-md`) 产物 `docs/research/late_session_backtest.md`
 
+**默认 0.85 只留 1 只时, 别重跑一次去拿「放宽名单」** —— 同一张候选表里就有 `above_average_price_ratio` 列,
+按阈值自己数一遍就行 (实测 12 只候选占比 0.562~0.917 → ≥0.70 的 7 只)。重跑 = 多 13 个请求。
+
 ## 实测基线 (2026-12-02)
 
 | 环节 | 数量 | 备注 |
 |---|---|---|
 | 预筛 | 379 只 | 主板 + 非ST + 市值区间 + 近20日涨停 |
 | 快照 | 379/379, **1 个请求** | 主板过滤前是 894 只 / 3 个请求 |
-| 候选 (过 8 条规则) | 12 只 | — |
-| ≥0.85 均价线占比 | **1 只** (603936 博敏电子, 占比 0.917) | ≥0.70 → 7 只 |
+| 候选 (过 8 条规则) | 12 只 | 漏斗: 379 →涨幅 75 → 量比 43 → 换手 15 → 市值 13 → 均价线 12 |
+| ≥0.85 均价线占比 | **1 只** (603936 博敏电子, 占比 0.917) | 其余 11 只占比 0.562~0.833 → ≥0.70 的 7 只 |
+
+> ⚠️ **12 不是常数** —— 它是快照那一刻的函数。涨幅那条 379 → 75 (卡掉 80%), 盘中不同时点名单会变。
 
 ## 跑后验证
 
