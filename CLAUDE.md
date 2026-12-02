@@ -108,9 +108,9 @@ TTM 亏损的票该列显示「—」是诚实表现, 别拿 `pe` 兜底。
 
 ---
 
-## 8 个 Slash 命令
+## 9 个 Slash 命令
 
 `/t-analyze` · `/t-sync-data` · `/t-backtest` · `/t-factor-5y` · `/t-wyckoff-a2m` ·
-`/t-etf-wyckoff-a2m` · `/t-finance-earnings-blowout` · `/t-guardrail`
+`/t-etf-wyckoff-a2m` · `/t-finance-earnings-blowout` · `/t-guardrail` · `/t-late-session`
 
 各自参数、性能基线与边界 → `.claude/skills/<name>/SKILL.md`。
