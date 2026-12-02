@@ -12,11 +12,11 @@ late_session_scan.py — 尾盘选股「实盘扫描」入口 (L1 网络层)
             主板非ST → 昨收市值落在放宽区间 → 近 20 交易日有过涨停
     Step 1  只对预筛结果拉实时快照 (400 只/请求)
     Step 2  用同一套筛选规则打分 → 名单
-    Step 3  (可选) 盯回踩: 价格贴到当日均价且不破 → 触发下单提示
+    Step 3  对候选拉当日 5 分钟 K 线, 验证「在均价线上方的时间占比」
 
 用法:
     bash tools/with_venv.sh python -m tools.storage.late_session_scan
-    bash tools/with_venv.sh python -m tools.storage.late_session_scan --watch
+    bash tools/with_venv.sh python -m tools.storage.late_session_scan --save-signals
 """
 from __future__ import annotations
 
@@ -135,26 +135,6 @@ def scan_once(daily: pd.DataFrame, stock_basic: pd.DataFrame) -> tuple[pd.DataFr
     return selected, evaluated
 
 
-def watch_average_price_touch(selected: pd.DataFrame, poll_seconds: int = 30,
-                              touch_ratio: float = 1.002) -> None:
-    """盯入选票回踩当日均价线 (价贴住均价且不破 → 触发)"""
-    if selected.empty:
-        print("  名单为空, 无需盯盘")
-        return
-    symbols = {code: to_sina_symbol(code) for code in selected["ts_code"]}
-    print(f"\n👀 盯回踩均价线 (每 {poll_seconds}s 一轮, 贴住阈值 {touch_ratio}) — Ctrl+C 退出")
-    while True:
-        snapshots = fetch_snapshots(list(symbols.values()))
-        for snapshot in snapshots:
-            code = snapshot["sina_symbol"][2:] + (".SH" if snapshot["sina_symbol"].startswith("sh") else ".SZ")
-            average_price = snapshot["traded_amount_yuan"] / snapshot["traded_volume_share"]
-            ratio = snapshot["price"] / average_price
-            if 1.0 <= ratio <= touch_ratio:
-                print(f"  🔔 {code} {snapshot['name']} 现价 {snapshot['price']} 均价 {average_price:.2f} "
-                      f"比值 {ratio:.4f} ← 回踩不破, 可下单")
-        time.sleep(poll_seconds)
-
-
 def compute_above_average_price_ratio(bars_today: list[dict]) -> float:
     """「在均价线上方的时间占比」: 收盘价高于当时累计均价的 K 线占比
 
@@ -208,7 +188,7 @@ def _today_string() -> str:
 
 
 def save_signals(selected: pd.DataFrame) -> Path:
-    """名单落盘 (给次日卖出盯盘用)"""
+    """名单落盘留档 (data/cache/late_session_signals/YYYYMMDD.json)"""
     import json
 
     out_dir = Path("data/cache/late_session_signals")
@@ -226,80 +206,15 @@ def save_signals(selected: pd.DataFrame) -> Path:
     return out_path
 
 
-def load_latest_signals() -> tuple[Path, list[dict]]:
-    """读最近一次落盘的名单"""
-    import json
-
-    out_dir = Path("data/cache/late_session_signals")
-    files = sorted(out_dir.glob("*.json"))
-    if not files:
-        return Path(""), []
-    latest = files[-1]
-    payload = json.loads(latest.read_text(encoding="utf-8"))
-    return latest, payload.get("signals", [])
-
-
-def watch_next_day_exit(sell_target_pct: float, stop_loss_pct: float,
-                        poll_seconds: int = 15) -> None:
-    """次日早盘盯盘: 冲高到目标 → 提示卖出; 跌破止损 → 提示离场
-
-    ⚠️ 只给**提示**, 不下单 (项目没有券商接口)。
-    """
-    signal_path, signals = load_latest_signals()
-    if not signals:
-        print("  找不到已落盘的信号 (data/cache/late_session_signals/*.json)")
-        return
-    symbols = {item["ts_code"]: to_sina_symbol(item["ts_code"]) for item in signals}
-    entry_prices = {item["ts_code"]: item["entry_price"] for item in signals}
-    print(f"\n💰 次日卖出盯盘 (信号来自 {signal_path.name}, {len(signals)} 只)")
-    print(f"   冲高 +{sell_target_pct}% → 卖出提示 | 跌破 -{stop_loss_pct}% → 离场提示 | "
-          f"每 {poll_seconds}s 一轮 — Ctrl+C 退出")
-    alerted: set[str] = set()
-    while True:
-        snapshots = fetch_snapshots(list(symbols.values()))
-        for snapshot in snapshots:
-            code = snapshot["sina_symbol"][2:] + (".SH" if snapshot["sina_symbol"].startswith("sh") else ".SZ")
-            entry_price = entry_prices.get(code)
-            if not entry_price:
-                continue
-            change_pct = (snapshot["price"] / entry_price - 1) * 100
-            limit_down_price = round(snapshot["previous_close"] * 0.9, 2)
-            if snapshot["price"] <= limit_down_price + 0.001:
-                print(f"  ⚠️  {code} {snapshot['name']} 跌停 {snapshot['price']} — **卖不出去**, 排队等开板")
-                alerted.add(code)
-            elif change_pct >= sell_target_pct and code not in alerted:
-                print(f"  🔔 {code} {snapshot['name']} 现价 {snapshot['price']} (进场 {entry_price:.2f}, "
-                      f"{change_pct:+.2f}%) → **冲高达标, 卖出**")
-                alerted.add(code)
-            elif change_pct <= -stop_loss_pct and code not in alerted:
-                print(f"  🛑 {code} {snapshot['name']} 现价 {snapshot['price']} (进场 {entry_price:.2f}, "
-                      f"{change_pct:+.2f}%) → **跌破止损, 离场**")
-                alerted.add(code)
-        time.sleep(poll_seconds)
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="尾盘选股实盘扫描 (先本地过滤再发请求)")
-    parser.add_argument("--watch", action="store_true", help="出名单后继续盯回踩均价线")
-    parser.add_argument("--exit-watch", action="store_true",
-                        help="次日卖出盯盘模式 (读已落盘名单, 冲高提示卖出)")
-    parser.add_argument("--sell-target", type=float, default=2.0, help="卖出目标涨幅%% (默认2)")
-    parser.add_argument("--stop-loss", type=float, default=1.0, help="卖出模式止损%% (默认1)")
-    parser.add_argument("--poll-seconds", type=int, default=30, help="盯盘轮询间隔秒 (默认30)")
-    parser.add_argument("--touch-ratio", type=float, default=1.002,
-                        help="贴住均价的比值上限 (默认1.002, 即贴住均价线)")
-    parser.add_argument("--save-signals", action="store_true", help="名单落盘 (供次日卖出盯盘)")
+    parser.add_argument("--save-signals", action="store_true",
+                        help="名单落盘留档 (data/cache/late_session_signals/YYYYMMDD.json)")
     parser.add_argument("--min-above-average-ratio", type=float,
                         default=SCREEN_RULES["均价线上方时间占比下限"],
                         help="「在均价线上方的时间占比」下限 (默认0.85)。"
                              "⚠️ 逐根严格判定会把候选全筛空, 实测 12 只候选占比 0.56~0.92")
     args = parser.parse_args()
-
-    if args.exit_watch:
-        print("=== 尾盘选股 · 次日卖出盯盘 ===")
-        watch_next_day_exit(args.sell_target, args.stop_loss,
-                             poll_seconds=max(5, args.poll_seconds // 2))
-        return 0
 
     print("=== 尾盘选股扫描 (实盘) ===")
     stock_basic = DataStore.load_stock_basic()
@@ -340,9 +255,6 @@ def main() -> int:
             saved = save_signals(selected)
             print(f"  💾 名单已落盘: {saved}")
 
-    if args.watch:
-        watch_average_price_touch(selected, poll_seconds=args.poll_seconds,
-                                  touch_ratio=args.touch_ratio)
     return 0
 
 
