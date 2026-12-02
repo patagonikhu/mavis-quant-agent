@@ -47,7 +47,10 @@ bash tools/with_venv.sh python -m tools.batch.late_session_backtest --years 2 --
 
 - 源: 新浪 `hq.sinajs.cn` (实时快照, 400 只/请求) + `quotes.sina.cn` (5分钟K线, 每候选 1 个)
 - 守门员白名单**只放行 2 个文件**: `tools/storage/sources/sina.py` + `tools/storage/late_session_scan.py`
-- 开销: 单次扫描 **13 个请求 / ~430 KB / ~3s** (1 快照批 + 12 只候选的分钟线); **回测 0 请求**
+- 开销: 单次扫描 **13 个请求 / ~180 KB / ~5s** (1 快照批 + 12 只候选的分钟线); **回测 0 请求**
+- **不重试** (2026-12-02 用户定): 失败即跳过, 但**会打印警告** —— 静默少一批 = 静默漏票
+- **5min K 线只拉 48 根** (`MINUTE_BARS_PER_DAY` = 一个完整交易日的 bar 数):
+  实测 datalen=48 的当日 VWAP 与 datalen=200 **完全一致**, 流量 6.6 KB vs 27.3 KB (省 76%)
 - 不落 `data/history/` —— 新浪数据不污染 L1 历史层
 - **回测必须 0 网络** (走 DataStore parquet), 别为了"更准"给回测加请求
 
@@ -118,12 +121,15 @@ bash tools/with_venv.sh python -m tools.batch.late_session_backtest --years 2 --
 
 - 漏斗: `Step 0 本地预筛 → N 只` → `Step 1 快照 X/Y 只 (Z 个请求, Ns)` → `Step 2 全部条件通过 → N 只`
 - 候选表 (stdout): 代码 / 名称 / 现价 / 涨幅 / 量比 / 换手率 / 总市值 / 近20日涨停 / 价均比 / 均价线上方占比 / 是否通过
-- 末行: `→ 在均价线上方时间占比 ≥X% 的: N 只 (代码...)`
+- 末行两行: `→ 候选 (过 8 条规则) N 只: <代码列表>` + `→ 均价线上方占比 ≥X% 通过 N 只: <代码列表>`
 - `--save-signals` 额外落 `data/cache/late_session_signals/YYYYMMDD.json`
 - 回测 (`--write-md`) 产物 `docs/research/late_session_backtest.md`
 
 **默认 0.85 只留 1 只时, 别重跑一次去拿「放宽名单」** —— 同一张候选表里就有 `above_average_price_ratio` 列,
 按阈值自己数一遍就行 (实测 12 只候选占比 0.562~0.917 → ≥0.70 的 7 只)。重跑 = 多 13 个请求。
+
+⚠️ **快照/分钟线失败会打警告** (「这批票没有行情」「按均价线规则不通过处理」) —— 看到警告要**在回复里说**,
+不能当没看见 —— 那表示有票是被「没数据」剔除的, 不是没入选。
 
 ## 实测基线 (2026-12-02)
 

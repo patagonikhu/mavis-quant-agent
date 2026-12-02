@@ -35,7 +35,12 @@ from tools.analysis.late_session_screener import (
     is_main_board,
     screen_candidates,
 )
-from tools.storage.sources.sina import fetch_minute_bars, fetch_snapshots, to_sina_symbol
+from tools.storage.sources.sina import (
+    MINUTE_BARS_PER_DAY,
+    fetch_minute_bars,
+    fetch_snapshots,
+    to_sina_symbol,
+)
 from tools.storage.store import DataStore
 
 # ---- 本地预筛参数 ----
@@ -149,7 +154,7 @@ def compute_above_average_price_ratio(bars_today: list[dict]) -> float:
         bars_today: 当日 5 分钟 K 线 (按时间升序)
 
     Returns:
-        0.0 ~ 1.0; 无有效 bar 时返回 1.0 (视为通过, 由调用方决定)
+        0.0 ~ 1.0; 无有效 bar 时返回 **0.0** (fail closed = 判定不通过)
     """
     cumulative_amount = 0.0
     cumulative_volume = 0.0
@@ -164,24 +169,34 @@ def compute_above_average_price_ratio(bars_today: list[dict]) -> float:
         if bar["close"] >= cumulative_amount / cumulative_volume:
             above += 1
     if total == 0:
-        return 1.0
+        return 0.0
     return above / total
 
 
 def verify_above_average_price(selected: pd.DataFrame) -> pd.DataFrame:
     """对候选票拉当日 5 分钟 K 线, 算「在均价线上方的时间占比」
 
-    ⚠️ 分钟线只对**候选**拉 (通常 0~12 只) —— 全市场拉不现实 (5min 只回溯 42 个交易日)。
+    ⚠️ 分钟线只对**候选**拉 (通常 0~12 只) —— 全市场拉不现实。
+    ⚠️ 只拉 **48 根** (一个完整交易日的 5min bar 数) —— 实测 datalen=48 的当日 VWAP
+       与 datalen=200 完全一致, 流量只有 1/4 (7 KB vs 27 KB)。
+    ⚠️ 拉不到 (接口失败) → 占比记 0.0 = **判定不通过** (fail closed),
+       不能当成「无异常 → 1.0 → 通过」。
     """
     if selected.empty:
         return selected
     ratios: dict[str, float] = {}
+    failed: list[str] = []
     for code in selected["ts_code"]:
         symbol = to_sina_symbol(code)
-        bars = fetch_minute_bars(symbol, scale=5, datalen=200)
+        bars = fetch_minute_bars(symbol, scale=5, datalen=MINUTE_BARS_PER_DAY)
         today = sorted((bar for bar in bars if bar["trade_time"][:10] == _today_string()),
                        key=lambda bar: bar["trade_time"])
         ratios[code] = compute_above_average_price_ratio(today)
+        if not today:
+            failed.append(code)
+    if failed:
+        print(f"  ⚠️  {len(failed)} 只拉不到当日分钟线, 已按「均价线规则不通过」剔除: "
+              f"{', '.join(failed)}")
     result = selected.copy()
     result["above_average_price_ratio"] = result["ts_code"].map(ratios)
     return result
@@ -253,8 +268,9 @@ def main() -> int:
                    "above_average_price_ratio", "通过均价线规则"]
         print()
         print(verified[columns].round(3).to_string(index=False))
-        print(f"\n  → 在均价线上方时间占比 ≥{threshold:.0%} 的: {len(selected)} 只 "
-              f"({', '.join(selected['ts_code']) if not selected.empty else '无'})")
+        print(f"\n  → 候选 (过 8 条规则) {len(verified)} 只: {', '.join(verified['ts_code'])}")
+        print(f"  → 均价线上方占比 ≥{threshold:.0%} 通过 {len(selected)} 只: "
+              f"{', '.join(selected['ts_code']) if not selected.empty else '无'}")
         if args.save_signals and not selected.empty:
             saved = save_signals(selected)
             print(f"  💾 名单已落盘: {saved}")
