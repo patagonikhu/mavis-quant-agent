@@ -31,6 +31,16 @@
 **合法源只有 `tushare.pro`**。
 **WAF 拒接域 (严禁直连)**: `push2*.eastmoney.com` / `web.ifzq.gtimg.cn` / `qtimg`。
 
+**✅ 例外: 新浪实时行情 (2026-12-02 用户拍板「这个可以例外」)**
+| 项 | 内容 |
+|---|---|
+| 适用范围 | **仅**尾盘选股实盘链路: `tools/storage/sources/sina.py` + `tools/storage/late_session_scan.py` |
+| 为什么 | tushare 拿不到盘中实时价 (`stk_mins` 限频 1 次/小时且收盘后才完整) → 无法做 14:00 当天出名单 |
+| 边界 | ① 回测仍 **0 网络**走本地 parquet ② 不落 DataStore (不污染 L1 数据层) ③ 守门员白名单**只放行这两个文件** |
+| 实测 | 单批 400 只/请求; 全主板非ST 3053 只 = 8 请求 1.5s; 先本地预筛后只需 1~3 个请求 |
+| 数据 | `hq.sinajs.cn/list=` (实时快照, GBK) + `quotes.sina.cn/.../getKLineData` (5min K线) |
+| 禁 | 不许把新浪数据写进 `data/history/` 当历史源 (历史只认 sync 落的 parquet) |
+
 **tushare 只允许出现在 sync 路径** (2026-11-12 固化, 守门员 AST 判定):
 `store.py` 的 `sync_*` 函数内可拉 (写盘原语), **同一文件其它函数出现 tushare = 违规**;
 `analysis` / `render` / `batch` 任何位置出现 tushare = 违规 (不靠 skill 推断, 未登记模块也报)。

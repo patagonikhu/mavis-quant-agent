@@ -23,7 +23,7 @@ L3 Render  →  tools/render/                     # 报告渲染
 
 | 代码类型 | 唯一路径 | 入口 | 禁止 |
 |---|---|---|---|
-| **网络拉数据** | `tools/storage/sources/tushare.py` | `tools.storage.sync` 调 | 任何业务层 import 网络库 |
+| **网络拉数据** | `tools/storage/sources/tushare.py` (历史) · `tools/storage/sources/sina.py` (盘中实时, **仅尾盘选股**, 见 CLAUDE.md 例外条款) | `tools.storage.sync` 调 · `tools.storage.late_session_scan` 调 | 任何业务层 import 网络库 |
 | **数据读** (DAO) | `tools/storage/store.py` (DataStore) | 25+ 公开方法, 7+ bulk | 直读 parquet / 直连 sqlite / 调 duckdb |
 | **数据落盘** | `tools/storage/caches/stk_factor_history.py` | sync 调 | 业务层自己写 parquet |
 | **3 strategy 类** | `tools/analysis/analysis_engine.py` | `AnalysisEngine.analyze(ctx)` | 自己拉数据, 直读 dump |
