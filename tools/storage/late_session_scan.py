@@ -34,7 +34,7 @@ from tools.analysis.late_session_screener import (
     evaluate_rules,
     screen_candidates,
 )
-from tools.storage.sources.sina import fetch_snapshots, to_sina_symbol
+from tools.storage.sources.sina import fetch_minute_bars, fetch_snapshots, to_sina_symbol
 from tools.storage.store import DataStore
 
 # ---- 本地预筛参数 ----
@@ -155,13 +155,151 @@ def watch_average_price_touch(selected: pd.DataFrame, poll_seconds: int = 30,
         time.sleep(poll_seconds)
 
 
+def compute_above_average_price_ratio(bars_today: list[dict]) -> float:
+    """「在均价线上方的时间占比」: 收盘价高于当时累计均价的 K 线占比
+
+    ⚠️ 不是「一根都不能跌破」—— 日内短暂跌破均价线是常态 (实测 48 根里常跌 3~5 根),
+       严格逐根判定会把候选全筛空。占比口径才对应「全天基本都在均价线上方」。
+
+    Args:
+        bars_today: 当日 5 分钟 K 线 (按时间升序)
+
+    Returns:
+        0.0 ~ 1.0; 无有效 bar 时返回 1.0 (视为通过, 由调用方决定)
+    """
+    cumulative_amount = 0.0
+    cumulative_volume = 0.0
+    total = 0
+    above = 0
+    for bar in bars_today:
+        cumulative_amount += bar["amount_yuan"]
+        cumulative_volume += bar["volume_share"]
+        if cumulative_volume <= 0:
+            continue
+        total += 1
+        if bar["close"] >= cumulative_amount / cumulative_volume:
+            above += 1
+    if total == 0:
+        return 1.0
+    return above / total
+
+
+def verify_above_average_price(selected: pd.DataFrame) -> pd.DataFrame:
+    """对候选票拉当日 5 分钟 K 线, 算「在均价线上方的时间占比」
+
+    ⚠️ 分钟线只对**候选**拉 (通常 0~12 只) —— 全市场拉不现实 (5min 只回溯 42 个交易日)。
+    """
+    if selected.empty:
+        return selected
+    ratios: dict[str, float] = {}
+    for code in selected["ts_code"]:
+        symbol = to_sina_symbol(code)
+        bars = fetch_minute_bars(symbol, scale=5, datalen=200)
+        today = sorted((bar for bar in bars if bar["trade_time"][:10] == _today_string()),
+                       key=lambda bar: bar["trade_time"])
+        ratios[code] = compute_above_average_price_ratio(today)
+    result = selected.copy()
+    result["above_average_price_ratio"] = result["ts_code"].map(ratios)
+    return result
+
+
+def _today_string() -> str:
+    return time.strftime("%Y-%m-%d")
+
+
+def save_signals(selected: pd.DataFrame) -> Path:
+    """名单落盘 (给次日卖出盯盘用)"""
+    import json
+
+    out_dir = Path("data/cache/late_session_signals")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"{time.strftime('%Y%m%d')}.json"
+    payload = {
+        "signal_date": time.strftime("%Y-%m-%d"),
+        "signals": [
+            {"ts_code": row["ts_code"], "name": row["name"],
+             "entry_price": float(row["price"])}
+            for _, row in selected.iterrows()
+        ],
+    }
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out_path
+
+
+def load_latest_signals() -> tuple[Path, list[dict]]:
+    """读最近一次落盘的名单"""
+    import json
+
+    out_dir = Path("data/cache/late_session_signals")
+    files = sorted(out_dir.glob("*.json"))
+    if not files:
+        return Path(""), []
+    latest = files[-1]
+    payload = json.loads(latest.read_text(encoding="utf-8"))
+    return latest, payload.get("signals", [])
+
+
+def watch_next_day_exit(sell_target_pct: float, stop_loss_pct: float,
+                        poll_seconds: int = 15) -> None:
+    """次日早盘盯盘: 冲高到目标 → 提示卖出; 跌破止损 → 提示离场
+
+    ⚠️ 只给**提示**, 不下单 (项目没有券商接口)。
+    """
+    signal_path, signals = load_latest_signals()
+    if not signals:
+        print("  找不到已落盘的信号 (data/cache/late_session_signals/*.json)")
+        return
+    symbols = {item["ts_code"]: to_sina_symbol(item["ts_code"]) for item in signals}
+    entry_prices = {item["ts_code"]: item["entry_price"] for item in signals}
+    print(f"\n💰 次日卖出盯盘 (信号来自 {signal_path.name}, {len(signals)} 只)")
+    print(f"   冲高 +{sell_target_pct}% → 卖出提示 | 跌破 -{stop_loss_pct}% → 离场提示 | "
+          f"每 {poll_seconds}s 一轮 — Ctrl+C 退出")
+    alerted: set[str] = set()
+    while True:
+        snapshots = fetch_snapshots(list(symbols.values()))
+        for snapshot in snapshots:
+            code = snapshot["sina_symbol"][2:] + (".SH" if snapshot["sina_symbol"].startswith("sh") else ".SZ")
+            entry_price = entry_prices.get(code)
+            if not entry_price:
+                continue
+            change_pct = (snapshot["price"] / entry_price - 1) * 100
+            limit_down_price = round(snapshot["previous_close"] * 0.9, 2)
+            if snapshot["price"] <= limit_down_price + 0.001:
+                print(f"  ⚠️  {code} {snapshot['name']} 跌停 {snapshot['price']} — **卖不出去**, 排队等开板")
+                alerted.add(code)
+            elif change_pct >= sell_target_pct and code not in alerted:
+                print(f"  🔔 {code} {snapshot['name']} 现价 {snapshot['price']} (进场 {entry_price:.2f}, "
+                      f"{change_pct:+.2f}%) → **冲高达标, 卖出**")
+                alerted.add(code)
+            elif change_pct <= -stop_loss_pct and code not in alerted:
+                print(f"  🛑 {code} {snapshot['name']} 现价 {snapshot['price']} (进场 {entry_price:.2f}, "
+                      f"{change_pct:+.2f}%) → **跌破止损, 离场**")
+                alerted.add(code)
+        time.sleep(poll_seconds)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="尾盘选股实盘扫描 (先本地过滤再发请求)")
     parser.add_argument("--watch", action="store_true", help="出名单后继续盯回踩均价线")
+    parser.add_argument("--exit-watch", action="store_true",
+                        help="次日卖出盯盘模式 (读已落盘名单, 冲高提示卖出)")
+    parser.add_argument("--sell-target", type=float, default=2.0, help="卖出目标涨幅%% (默认2)")
+    parser.add_argument("--stop-loss", type=float, default=1.0, help="卖出模式止损%% (默认1)")
     parser.add_argument("--poll-seconds", type=int, default=30, help="盯盘轮询间隔秒 (默认30)")
     parser.add_argument("--touch-ratio", type=float, default=1.002,
                         help="贴住均价的比值上限 (默认1.002, 即贴住均价线)")
+    parser.add_argument("--save-signals", action="store_true", help="名单落盘 (供次日卖出盯盘)")
+    parser.add_argument("--min-above-average-ratio", type=float,
+                        default=SCREEN_RULES["均价线上方时间占比下限"],
+                        help="「在均价线上方的时间占比」下限 (默认0.85)。"
+                             "⚠️ 逐根严格判定会把候选全筛空, 实测 12 只候选占比 0.56~0.92")
     args = parser.parse_args()
+
+    if args.exit_watch:
+        print("=== 尾盘选股 · 次日卖出盯盘 ===")
+        watch_next_day_exit(args.sell_target, args.stop_loss,
+                             poll_seconds=max(5, args.poll_seconds // 2))
+        return 0
 
     print("=== 尾盘选股扫描 (实盘) ===")
     stock_basic = DataStore.load_stock_basic()
@@ -187,10 +325,20 @@ def main() -> int:
     print(f"  Step 2 全部条件通过 → {len(selected)} 只")
 
     if not selected.empty:
+        verified = verify_above_average_price(selected)
+        threshold = args.min_above_average_ratio
+        verified["通过均价线规则"] = verified["above_average_price_ratio"] >= threshold
+        selected = verified[verified["通过均价线规则"]].copy()
         columns = ["ts_code", "name", "price", "change_pct", "volume_ratio", "turnover_rate",
-                   "total_market_value_yi", "recent_limit_up_pct", "price_to_average"]
+                   "total_market_value_yi", "recent_limit_up_pct", "price_to_average",
+                   "above_average_price_ratio", "通过均价线规则"]
         print()
-        print(selected[columns].round(3).to_string(index=False))
+        print(verified[columns].round(3).to_string(index=False))
+        print(f"\n  → 在均价线上方时间占比 ≥{threshold:.0%} 的: {len(selected)} 只 "
+              f"({', '.join(selected['ts_code']) if not selected.empty else '无'})")
+        if args.save_signals and not selected.empty:
+            saved = save_signals(selected)
+            print(f"  💾 名单已落盘: {saved}")
 
     if args.watch:
         watch_average_price_touch(selected, poll_seconds=args.poll_seconds,

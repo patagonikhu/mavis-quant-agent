@@ -38,6 +38,7 @@ SCREEN_RULES: dict[str, float] = {
     "总市值下限_亿": 50.0,
     "总市值上限_亿": 200.0,
     "回踩均价线上限_比": 1.02,   # 价格/当日均价 上限 (回踩 = 贴近但不破)
+    "均价线上方时间占比下限": 0.85,  # 多少比例的 K 线收盘价在累计均价之上
 }
 
 # 沪深主板代码前缀 (排除 300/301 创业板, 688/689 科创板, 8xx/920 北交所)
@@ -95,7 +96,13 @@ def evaluate_rules(frame: pd.DataFrame) -> pd.DataFrame:
         rules["换手率下限_pct"], rules["换手率上限_pct"])
     df["rule_market_value_range"] = df["total_market_value_yi"].between(
         rules["总市值下限_亿"], rules["总市值上限_亿"])
-    df["rule_above_average_price"] = df["price_to_average"] >= 1.0
+    # 「全天在均价线上方」: 有分钟轨迹时用**逐根验证** (收盘价在累计均价之上的 K 线占比),
+    # 没轨迹时退回「现价 > 当日均价」的近似 (盘中只能知道当前时点)。
+    if "above_average_price_ratio" in df.columns:
+        ratio = df["above_average_price_ratio"].fillna(1.0)
+        df["rule_above_average_price"] = ratio >= rules["均价线上方时间占比下限"]
+    else:
+        df["rule_above_average_price"] = df["price_to_average"] >= 1.0
     df["rule_touch_average_price"] = df["price_to_average"].between(
         1.0, rules["回踩均价线上限_比"])
 
