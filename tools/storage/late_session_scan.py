@@ -32,6 +32,7 @@ import pandas as pd
 from tools.analysis.late_session_screener import (
     SCREEN_RULES,
     evaluate_rules,
+    is_main_board,
     screen_candidates,
 )
 from tools.storage.sources.sina import fetch_minute_bars, fetch_snapshots, to_sina_symbol
@@ -63,6 +64,9 @@ def build_prefilter(daily: pd.DataFrame, stock_basic: pd.DataFrame) -> pd.DataFr
         & stock_basic["float_share"].gt(0)
         & ~stock_basic["name"].astype(str).str.contains("ST", na=False)
     ].copy()
+    # 主板过滤放这里 (不是等到 Step 2 的 rule_main_board):
+    # 创业板/科创板/北交所 后面本来也会被规则 1 剔掉, 先剔掉能少发 2 个快照请求。
+    universe = universe[universe["ts_code"].map(is_main_board)].copy()
 
     trade_dates = _latest_trade_dates(daily, RECENT_LIMIT_UP_DAYS + AVERAGE_VOLUME_DAYS + 1)
     latest_date = trade_dates[-1]
