@@ -37,13 +37,14 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan --scan-workers 12
 bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 ```
 
-> **默认 = strict + loose 两档都跑** (2026-11-10 用户明确要求, 代码里 `DEFAULT_TIER` 常量 + 回归测试锁住):
-> 公共前置 `exclude-st` → `exclude-loss` (剔亏损股) → `exclude-stale` (剔数据陈旧) → V13 严判扫描 → 命中后按**行业内市值名次**分档。
-> **strict** = 行业内**总市值名次** ≤ **3** **且** **流通市值名次** ≤ **3** (两个口径都要行业**前三名**); **loose** = 命中 A→M 但不满足这两个名次。
+> **默认 = 只出 strict 一档** (2026-12-03 用户定调「把 loose 去掉, 不需要 loose」):
+> 公共前置 `exclude-st` → `exclude-loss` (剔亏损股) → `exclude-stale` (剔数据陈旧) → V13 严判扫描 → 命中后按**行业内市值名次**筛一道。
+> **入选 = 命中 A→M 且**行业内**总市值名次** ≤ **3** **且** **流通市值名次** ≤ **3** (两个口径都要行业**前三名**)。
+> 命中但行业地位不达标的票 → **只报数, 不出详报, 不进命中清单**。
 > ⚠️ 2026-11-13 换口径: 分位 → **名次** (分位是相对口径, 门槛含义随行业规模漂移; 名次是绝对口径)。
 > ⚠️ 2026-11-16 再加一道: 流通市值名次也要 ≤ 3 (用户: 「流通市值也要前三才行」) —— 总市值第一但流通盘小的票 (国有大行 / 大额限售股) 不是真龙头。
-> 详报落**两个目录**: `docs/wyckoff-a2m/` (strict) + `docs/wyckoff-a2m-loose/` (loose)。
-> `--tier strict|loose` 只是「本次只看一档」的视图, **不是默认行为**。
+> 详报只落**一个目录**: `docs/wyckoff-a2m/`。旧 `docs/wyckoff-a2m-loose/` 会在下次跑时被整体移到回收站 (可恢复)。
+> `--tier` / `--loose-report-subdir` flag 已删; 改门槛用 `--industry-pos-rank` / `--industry-pos-pctile`。
 > 任何 flag 关/换门槛都用 `--help` 看当前默认 + 含义,不要凭记忆。
 
 > 📋 **每次跑开头会自动打印「本次运行生效条件」** (2026-10-29 加):
@@ -52,9 +53,9 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 > 用户问"现在的条件是啥"→ 看这段打印, 不要背文档。
 > 同样一份条件也会写进 `docs/wyckoff-a2m.md` 头部的「本次生效条件」表, 便于事后追溯。
 
-## 过滤链 (2026-11-10 重排: 公共前置 + 两档分档)
+## 过滤链 (2026-11-10 重排: 公共前置 + 命中后按行业地位筛)
 
-**公共前置** (候选池阶段, 两档都生效, 1 次 SQL/步):
+**公共前置** (候选池阶段就生效, 1 次 SQL/步):
 
 | 步 | 过滤 | 默认 | 剩余 (2026-11-10 实测) |
 |---|---|---|---|
@@ -71,26 +72,25 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 > 门槛 20 个交易日 = 实测分布里 lag ≤ 15 (正常停牌) 与 ≥ 37 (退市) 之间的干净断层。
 > 关掉用 `--include-stale`。
 
-**命中后分档** (两档互斥, 一只票只进一档):
+**命中后按行业地位筛一道** (2026-12-03 起只留一档):
 
 | 档 | 定义 | 命中 (2026-11-18 实测) |
 |---|---|---|
-| **strict** | **行业内总市值名次 ≤ 3 且 流通市值名次 ≤ 3** (两个口径都要行业**前三名**, SW2021 **三级**行业 · 120 交易日窗口) | 13 |
-| **loose** | 命中 A→M 但不在行业前三名 (含**判定不了位置**的票: 不在成分表 / 窗口末日无市值) | 11 |
+| **strict (唯一档)** | **行业内总市值名次 ≤ 3 且 流通市值名次 ≤ 3** (两个口径都要行业**前三名**, SW2021 **三级**行业 · 120 交易日窗口) | 13 |
+| ~~loose~~ | **已移除** (2026-12-03 用户定调) —— 命中但不在行业前三名的票只报数, 不出详报 | — |
 
-> 实测 (2026-11-18, 24 只命中): strict 13 只 / loose 11 只。
+> 实测 (2026-11-18, 24 只命中): strict 13 只 / loose 11 只 (当时还有 loose 档; 现已去掉)。
 
 > 📋 **命中表第一列是「转变距今(根)」, 不是天数** (2026-11-18 改):
 > 「当日」= 最后一根 K 线当天就转 M (最新), 「2根前」= 2 根前转。
 > 排序按距今根数**升序** → 当天刚启动的排最前。
 > (旧口径写「转变天数 T-37」是错的 —— 那是 40 根判定窗口内的位置索引, 读成 37 天前会误判成陈年旧闻)
 
-> ⚠️ **为什么门槛放命中后而不是候选池**: 放前面 loose 栏永远是空的 ——
-> 被门槛剔掉的票压根不会被扫到, 分不出「命中了但位置不够」这一批。
+> ⚠️ **为什么门槛放命中后而不是候选池**: 行业名次要跟**全行业**比, 候选池阶段算不了。
 > 代价 (2026-11-10 实测): 候选池 557 → 3610, 扫描 18s → 104s。
 > ⚠️ 这个代价已经用**并行扫描**摊掉: 2026-11-10 改 mp.spawn 8 进程后 → **15s** (命中集合零差异)。
 
-**档位定义在代码内** —— `tools/batch/wyckoff_a2m_scan.py::FILTER_TIERS`, 改门槛改那个字典。
+**入选门槛定义在代码内** —— `tools/batch/wyckoff_a2m_scan.py::FILTER_TIERS["strict"]`, 改门槛改那个字典。
 细 flag `--industry-pos-rank` (名次, 默认 3) 覆盖字典 —— **一个数管两个口径** (总市值 + 流通市值 都要 ≤ 它)。
 ⚠️ **两套口径互斥**: `--industry-pos-pctile` (分位 %) 是备用口径, 显式传它会让名次口径让位 (分位口径默认 0 = 不用)。
 
@@ -150,22 +150,21 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 **收紧**: `--industry-pos-rank 2` (两个口径都前 2 名) / `--industry-pos-rank 1` (两个口径都只行业老大)。
 **换回分位口径**: `--industry-pos-pctile 10` (显式传 → 名次口径让位)。
 
-**看 loose 档**: `--tier loose` 只输出位置不够那批 (复盘用); `--tier both` 两档都出 (默认)。
+**位置不够的那批**: 不再出详报 (2026-12-03 去掉 loose 档), 只在漏斗里报个数 —— 行业地位不达标 → 不入选。
 
 ## 跑流程
 
-1. **step 1 — 扫描**: 全市场过公共前置 (`_filter_by_st` → `DataStore.filter_codes_by_finance` 剔亏损 → `_filter_stale_data` 剔数据陈旧) → V13 严判 (`tools/batch/wyckoff_a2m_scan.py::_process_one`) → 命中后按**行业内总市值名次 + 流通市值名次**分 strict / loose 两档,复用 AnalysisEngine + compute_factor_history,跟 `/t-analyze` 100% 一致
-2. **step 2 — 详报**: 命中后逐只跑 `/t-analyze <code>` (默认前 100, 0=全部),按档位落**两个独立目录**:
-   - strict 档 → `docs/wyckoff-a2m/` (`--report-subdir`)
-   - loose 档 → `docs/wyckoff-a2m-loose/` (`--loose-report-subdir`, 默认 `<report-subdir>-loose`)
-   只出 `--tier` 选中的档。两个目录的**票集合互斥** —— 一只票换档时旧副本自动移到回收站 (`safe_delete`)。
+1. **step 1 — 扫描**: 全市场过公共前置 (`_filter_by_st` → `DataStore.filter_codes_by_finance` 剔亏损 → `_filter_stale_data` 剔数据陈旧) → V13 严判 (`tools/batch/wyckoff_a2m_scan.py::_process_one`) → 命中后按**行业内总市值名次 + 流通市值名次**筛一道 (只留 strict 一档),复用 AnalysisEngine + compute_factor_history,跟 `/t-analyze` 100% 一致
+2. **step 2 — 详报**: 入选票逐只跑 `/t-analyze <code>` (默认前 100, 0=全部),落**唯一目录**:
+   - `docs/wyckoff-a2m/` (`--report-subdir`)
+   旧 `docs/wyckoff-a2m-loose/` 里的历史副本 → 跑的时候整体移到回收站 (`safe_delete`, 可恢复)。
 
 ### step 2 两种模式 (2026-10-29 加 `--refresh`, **2026-11-02 起 `--refresh` 是默认**)
 
 | 模式 | 行为 | 用 flag |
 |---|---|---|
 | **刷新 (默认)** | **不清空**, 分 3 类处理 | (无, 默认开) |
-| **清空** | 先清空 `docs/wyckoff-a2m/` + `docs/wyckoff-a2m-loose/`,再生成命中的详报 (走 `safe_delete` → 回收站) | `--clean` |
+| **清空** | 先清空 `docs/wyckoff-a2m/`,再生成入选票的详报 (走 `safe_delete` → 回收站) | `--clean` |
 
 > ⚠️ **2026-11-02 变更**: 清空从默认改成 opt-in (`--clean`)。
 > 原因: 旧逻辑用 `p.unlink()` **直接删除**, 不进回收站, 而 `docs/` 被 `.gitignore` 排除 → **删了就没了, 恢复不了**。
@@ -181,17 +180,17 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 
 最终目录 = 旧文件 ∪ 本次命中, **不删任何历史票**。
 
-### strict 目录「门槛清退」 (2026-11-13 加)
+### 详报目录「门槛清退」 (2026-11-13 加, 2026-12-03 扩到「命中但不达标」)
 
 `--refresh` 的「不删历史票」有一条例外, 用户明确要求 (**「下面不符合的就 移走」**):
 
 | 票的处境 | 处理 |
 |---|---|
-| 本次命中但落 loose (换档) | 旧副本移到回收站 (原有的「换档迁移」逻辑) |
+| **本次命中但行业名次不达标** | **移走** (2026-12-03 去掉 loose 档后, 这批不再有地方放) |
 | **本次没命中 + 总市值或流通市值名次超门槛** | **移走** (走回收站, 可恢复) |
 | 本次没命中 + 两个名次**都在前 N** | 保留留档 (仍符合门槛, 只是这次没启动, 是复盘素材) |
 
-> ⚠️ 清退只动 **strict 目录**, 且只清「名次超门槛」的 —— 不动「名次仍在前 N 但本次没命中」的留档票。
+> ⚠️ 清退只动 **详报目录**, 且只清「名次超门槛」的 —— 不动「名次仍在前 N 但本次没命中」的留档票。
 > 实测 (2026-11-13): strict 目录 54 份 → 清退 29 份 → 剩 26 份 (3 只本次命中 + 23 只仍在前 3 名)。
 > ⚠️ **清退名单要写进 md** (2026-11-16 修): 之前那段只 append 到内存 lines, 落盘发生在清退**之前**
 > → 移走了哪几只从来查不到。现在清退后重写一次 md, 带「## 门槛清退」段 (含两个名次)。
@@ -219,7 +218,7 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 ## 数据特性 (这是必须知道的)
 
 - **0 网络**, 走 duckdb daily parquet
-- 全市场 **17s** (2026-11-18 实测 3394 票扫描), 5460 → ST 排 → 亏损排 → 陈旧排 → **3394 票** → 命中 24 只 → 分 strict / loose 两档
+- 全市场 **17s** (2026-11-18 实测 3394 票扫描), 5460 → ST 排 → 亏损排 → 陈旧排 → **3394 票** → 命中 24 只 → 按行业名次筛出入选票 (2026-12-03 起只留一档)
 - **扫描阶段走 mp.spawn 并行** (`--scan-workers`, 默认 8): `scan_sub_events` 是纯 Python 循环, **ThreadPool 无效 (GIL), mp.spawn 能绕开**
   → 实测 串行 104s → 8 进程 15s (**6.8x**), 命中集合逐只比对**零差异**
 - **详报阶段 6s** (90 份, 12 worker): 靠修掉 `DataStore.get_market_cap_near_dates` 的全市场读
@@ -229,7 +228,7 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 - ⚠️ **不能用 mp.fork** (duckdb fork 后死锁)
 - 2026-11-02 起默认**不清空** `docs/wyckoff-a2m/` (--refresh 默认开); `--clean` 才清空 (走回收站, 可恢复)
 - 详报目录跟 watchlist 完全隔离,不污染自选
-- 详报分两个目录 (strict / loose), 票集合互斥; 换档时旧副本自动挪到回收站
+- 详报只落**一个目录** `docs/wyckoff-a2m/` (2026-12-03 去掉 loose 档); 旧 loose 目录整体挪到回收站
 - 数据日期 = parquet 最新 trade_date,不是 wall clock
 
 ## 🚫 本 skill 不做什么 (越界 = 违规)
@@ -242,13 +241,13 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 | **不跑 ETF 版** | ETF 走独立 skill `/t-etf-wyckoff-a2m` (过滤链不同), 别混着跑 |
 | **不改过滤链 / V13 严判** | 过滤链是调参后的固化口径, 想调 → 报告给用户 |
 | **不跑 `/t-analyze --all` 全量** | 只对**命中**票出详报; 股票全量详报是 `/t-analyze --all` 的活 |
-| **不碰 watchlist** | 详报落 `docs/wyckoff-a2m/` + `docs/wyckoff-a2m-loose/`, 与自选池**完全隔离**, 不污染 watchlist |
-| **不加 `--clean` 除非用户明说** | `--clean` 清空两个详报目录 (走回收站, 可恢复) |
+| **不碰 watchlist** | 详报落 `docs/wyckoff-a2m/`, 与自选池**完全隔离**, 不污染 watchlist |
+| **不加 `--clean` 除非用户明说** | `--clean` 清空详报目录 (走回收站, 可恢复) |
 
 > 通用原则见 CLAUDE.md「Skill 越界铁律」: 不改代码只报告 / 不追加用户没要的 flag / 不自己跑 sync。
 
 **📤 输出契约** (跑完 stdout 里就有, **别再去 grep md / 重算一遍**):
-- stdout 有「命中 N 只」+ 过滤漏斗 (每个 step 前后剩余数) + 末尾「分档: strict N 只 / loose N 只」
+- stdout 有「入选 N 只 (V13 命中 M 只)」+ 过滤漏斗 (每个 step 前后剩余数)
 - **命中清单在 `docs/wyckoff-a2m.md`** —— 要清单 grep 那个文件, **别重扫一遍**
 
 ## 命名沿革 (关键节点)
@@ -280,9 +279,8 @@ bash tools/with_venv.sh python -m tools.batch.wyckoff_a2m_scan
 > 加 `--full` 才叠全市场扫描 (15s)。验证预算表见 `handbook/AGENT_MEMORY.md`。
 
 ```bash
-# 详报全列
-ls docs/wyckoff-a2m/analyze-*.md | wc -l          # strict 档
-ls docs/wyckoff-a2m-loose/analyze-*.md | wc -l    # loose 档
+# 详报全列 (入选票 + 历史留档, 同一个目录)
+ls docs/wyckoff-a2m/analyze-*.md | wc -l
 
 # lint 单个详报 (数据完整性)
 bash tools/with_venv.sh python -m tools.render.report_linter docs/wyckoff-a2m/analyze-605189-富春染织.md all

@@ -864,3 +864,40 @@ lag ≤ 15 是**正常停牌**, ≥ 37 是**退市**, 中间是干净断层 → 
 
 **相关代码:**
 - `tools/render/report_renderer.py::_section_industry_position` (空路径去尾部 `\n`)
+
+---
+
+### 🟢 去掉 loose 档: 只留 strict 一档 (2026-12-03 用户定调)
+
+**用户原话**: 「改一下, 把 loose 去掉, 不需要 loose」。
+
+**为什么砍**: 2026-12-03 实测全市场 V13 命中 **183 只** (普涨行情, 创业板指 4 天 +16.1%,
+科创50 +21.5% → 大量票被动从 A 推入 M)。分档后 **strict 27 只 / loose 156 只** ——
+loose 占 85%, 意味着详报目录里 156 份是「命中了但不是行业龙头」的票, **选股区分度极低**。
+A→M 这套规则的本意是「抄行业龙头的启动」, loose 档跟初衷不对口。
+
+**改了什么** (代码 = 真源 `tools/batch/wyckoff_a2m_scan.py`):
+| 项 | 改前 | 改后 |
+|---|---|---|
+| 档位 | strict + loose 两档 (`DEFAULT_TIER="both"`) | **只留 strict 一档** |
+| `--tier` / `--loose-report-subdir` flag | 有 | **删** (传了不报错但静默失效 = 坑) |
+| 详报目录 | `docs/wyckoff-a2m/` + `docs/wyckoff-a2m-loose/` | **只 `docs/wyckoff-a2m/`** |
+| 命中但地位不达标 | 进 loose 档出详报 | **只报数**, 不出详报, 不进清单 |
+| 旧 loose 目录 | — | 整体移到**回收站** (`safe_delete`, 可恢复) |
+| md 漏斗 | strict / loose 两行 | `入选 (出详报)` + `行业地位不达标 (不出详报)` |
+
+**连带要改的地方** (漏一个就红): `tools/verify.py::parse_scan_md` (抠 md 数字的 key 变了)
+→ `tests/unit/test_verify_tool.py` (读真实 md, 格式变了直接 KeyError)
+→ `tests/unit/test_a2m_filter_tiers.py` (契约测试反过来锁「loose 不许复活」)
+→ `tools/storage/sync.py::_needed_l3_codes` (按需 L3 的 docs 子目录列表)
+→ `.claude/skills/t-wyckoff-a2m/SKILL.md` (文档漂移 = 守门员第 3 项)。
+
+**⛔ 通用教训**:
+1. **回归测试锁的是「不许悄悄改」, 不是「不许用户改」** —— 代码里那句
+   「有回归测试锁这个默认值, 改之前先问用户」, 指的是**用户没表态时**不许自己动。
+   用户明确说了「去掉」→ 契约就解除了, 直接改 (本次 `DEFAULT_TIER` 常量 + 锁它的测试一起删)。
+2. **砍档位是「降低产出」, 不是「放宽门槛」** —— 所以配套动作是
+   *旧目录进回收站* (可恢复), 不是 `unlink` 直删; 命中但被筛掉的票**报数**保留可见性,
+   别让它从漏斗里凭空消失 (用户要知道自己筛掉了多少)。
+3. **删 flag 要连文档和调用方一起删** —— 留着 `--tier` 的话, 用户传 `--tier loose`
+   会「不报错但静默失效」, 比直接报错更坑 (本项目的死 flag 铁律)。

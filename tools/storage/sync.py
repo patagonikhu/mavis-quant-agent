@@ -636,7 +636,7 @@ def _needed_l3_codes() -> set[str]:
     """按需 L3 行业集合 —— **谁有报告, 谁就需要行业数据**
 
     范围 = watchlist.json 全部票 + docs/ 下已有个股报告的票
-    (portfolio / watchlist / blowout / wyckoff-a2m / wyckoff-a2m-loose)
+    (portfolio / watchlist / blowout / wyckoff-a2m)
 
     为什么按需 (用户要求「网络请求最少」):
       - 全量 337 个 L3 → **337 次请求** (每指数 1 次, 单拉一次拿全历史);
@@ -672,8 +672,7 @@ def _needed_l3_codes() -> set[str]:
     try:
         import re
         from pathlib import Path
-        for sub in ("portfolio", "watchlist", "blowout",
-                    "wyckoff-a2m", "wyckoff-a2m-loose"):
+        for sub in ("portfolio", "watchlist", "blowout", "wyckoff-a2m"):
             d = Path("docs") / sub
             if not d.exists():
                 continue

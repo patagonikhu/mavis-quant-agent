@@ -634,7 +634,7 @@ Type: rule
 ⚠️ **单拉带 ts_code = 1 次拿全历史** (实测 1697~4000 行, 回溯到 20100524) → 每个行业 1 次请求, 不用翻页。
 
 **按需范围 = watchlist 全部票 + `docs/` 下已有个股报告的票**
-(portfolio / watchlist / blowout / wyckoff-a2m / wyckoff-a2m-loose)。
+(portfolio / watchlist / blowout / wyckoff-a2m)。
 ⛔ **只按 watchlist 算会漏**: 2026-11-12 实测只算 watchlist = 75 个 L3 →
 112 份 a2m 详报里 7 份整列「—」 (a2m 留档票不在 watchlist)。加进 docs 扫描后 = 139 个, 全部有值。
 

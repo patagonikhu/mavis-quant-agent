@@ -32,7 +32,7 @@ LEADER_TOP_PCTILE = 10.0        # 前 10% 算龙头
 
 # 行业口径层级: "L2" (申万二级) / "L3" (申万三级)
 # 2026-11-12 改: **默认 L3** (用户要求「股票显示 L3 的板块」) —— 个股报告的
-#   🏆行业地位 + /t-wyckoff-a2m 的 strict/loose 分档都用 L3 口径, 两处同口径
+#   🏆行业地位 + /t-wyckoff-a2m 的入选门槛都用 L3 口径, 两处同口径
 #   (CLAUDE.md「跟报告 🏆行业地位 同口径同窗口」这条原则不能破)。
 #   L3 归属信息在 industry_member.parquet 里现成 (l3_code/l3_name) → **0 网络请求**。
 #
@@ -177,7 +177,7 @@ def _complete_window(trading_days: int) -> tuple[int, int]:
 def compute_industry_market_cap_ranks(codes: list[str],
                                       trading_days: int = 120,
                                       level: str = INDUSTRY_LEVEL) -> dict[str, dict]:
-    """一批票的行业内**市值排名** (批量版, 供 /t-wyckoff-a2m 分档用)
+    """一批票的行业内**市值排名** (批量版, 供 /t-wyckoff-a2m 入选筛选用)
 
     跟 compute_industry_position **同口径** (同窗口 / 同市值源 / 同分位算法 / 同层级),
     区别只在效率: **按行业只算一次** —— 同行业的票共用一次市值快照, 不重复算。

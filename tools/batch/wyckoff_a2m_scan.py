@@ -222,11 +222,10 @@ from tools.batch.a2m_report_common import (  # noqa: E402
 
 
 # ── 过滤链档位 (2026-11-10 加, 2026-11-12 换口径) ───────────────────────
-# 公共前置 (两档都生效, 候选池阶段就剔):
+# 公共前置 (候选池阶段就剔):
 #     ① ST/*ST 退市风险        ② 亏损股 (PE_TTM 算不出 = TTM 亏损)
-# 命中后分档 (两档互斥):
-#     strict → **行业内市值分位 ≤ 30%** (行业地位前 30%)
-#     loose  → 命中 A→M 但市值分位不在前 30%
+# 命中后按**行业地位**再筛一道 (2026-12-03 用户定调: 去掉 loose 档, 只留 strict 一档):
+#     入选 = 命中 A→M **且** 行业内市值名次 ≤ N (总市值 + 流通市值 双口径)
 #
 # 2026-11-12 换口径 (用户决定): 原来的 PE/质量/杠杆 三闸 **整档作废** ——
 # "现在的逻辑效果不好" → 改用**市值位置**。理由:
@@ -241,8 +240,7 @@ from tools.batch.a2m_report_common import (  # noqa: E402
 #     第 1 名分位都 > 10%); 命中票 strict 数 5 → 1 只。
 #     30% 下只有 39 个 (12%) 出局, 且 L3 口径并不比 L2 松 (5 vs 6 只)。
 #
-# 为什么门槛放命中后而不是候选池: 放前面 loose 栏永远是空的 ——
-# 被门槛剔掉的票压根不会被扫到, 分不出「命中了但位置不够」这一批。
+# 为什么门槛放命中后而不是候选池: 行业名次要跟**全行业**比, 候选池阶段算不了。
 #
 # 改门槛改这个字典 (代码内, 跟过滤链放一起)。
 #
@@ -258,21 +256,16 @@ from tools.batch.a2m_report_common import (  # noqa: E402
 #   - 为什么加: 总市值第一但流通盘小 (国有大行 / 大额限售股) 的票不是真龙头。
 #   - 实测 (2026-11-16, 25 只命中): 现有 10 只 strict 恰好流通市值也都是前三
 #     → 命中集不变, 但规则变严 (以后「总市值前三 + 流通名次靠后」的票会被挡掉)。
+# 🟢 2026-12-03 用户定调: **去掉 loose 档**, 只留 strict 一档 (只要行业龙头)。
+#   门槛值的真源仍是这个字典 (名字保持 FILTER_TIERS 不变 —— handbook 指向它)。
 FILTER_TIERS: dict[str, dict] = {
-    # strict 档: 行业内总市值排名前 N 名 **且** 流通市值排名前 N 名
+    # 入选门槛: 行业内总市值排名前 N 名 **且** 流通市值排名前 N 名
     #   (2026-11-13 用户定调「只看行业前三名」; 2026-11-16 加流通市值同口径)
     "strict": {
-        "industry_pos_rank": 3,      # 总市值名次 ≤ 这个值 且 流通市值名次 ≤ 这个值 → strict (0 = 不限, 全进)
+        "industry_pos_rank": 3,      # 总市值名次 ≤ 这个值 且 流通市值名次 ≤ 这个值 → 入选 (0 = 不限, 全进)
         "industry_pos_pctile": 0.0,  # 备用口径: 市值分位上限 % (默认 0 = 不用)
     },
-    # loose 档: strict 的补集 (命中 A→M 但位置不够), 无额外门槛
-    "loose": {},
 }
-
-# 🔴 契约 (2026-11-10 用户明确要求): 默认必须 **strict + loose 两档都跑**。
-# 单档只是「本次只看一档」的视图, 不是「默认只跑一档」。
-# 有回归测试锁这个默认值 (tests/unit/test_a2m_filter_tiers.py), 改之前先问用户。
-DEFAULT_TIER = "both"
 
 # 细 flag → 门槛字段 的映射 (显式传了才覆盖 FILTER_TIERS, None = 没传)
 TIER_OVERRIDE_KEYS = (
@@ -472,14 +465,12 @@ def _print_effective_conditions(args) -> None:
     print(f"    2. exclude-loss      : {fin_desc}")
     print(f"    3. exclude-stale     : {stale_desc}")
 
-    print(f"\n  【strict 档门槛】(命中后分档用, 不满足 → 进 loose 档)")
+    print(f"\n  【入选门槛】(命中后筛行业地位, 不满足 → 不入选)")
     print(f"    4. industry-pos-rank  : {pos_desc}")
     print(f"    5. 行业位置口径        : SW2021 **三级**行业 · 总市值 + 流通市值 双排名 · 窗口 120 交易日 (同报告 🏆行业地位)")
-    print(f"    6. PE / 质量 / 杠杆    : 仅展示, 不参与分档 (2026-11-12 起整档作废)")
+    print(f"    6. PE / 质量 / 杠杆    : 仅展示, 不参与筛选 (2026-11-12 起整档作废)")
 
-    tier_desc = {"strict": "只输出 strict 档", "loose": "只输出 loose 档",
-                 "both": "两档都输出"}[args.tier]
-    print(f"\n  【输出档位】: {args.tier} ({tier_desc})")
+    print(f"\n  【输出档位】: 只出 strict 一档 (2026-12-03 用户定调: 去掉 loose)")
 
     print(f"\n  【V13 严判】(硬编码, 无 flag 可调)")
     print(f"    ① 当前 K 线 stage == Markup            (必须)")
@@ -529,10 +520,7 @@ def main():
     ap.add_argument("--report-top", type=int, default=100,
                     help="--full-report 时只详报前 N 只 (默认 100, 0=全部)")
     ap.add_argument("--report-subdir", default="wyckoff-a2m",
-                    help="strict 档详报输出子目录 (默认 wyckoff-a2m)")
-    ap.add_argument("--loose-report-subdir", default=None,
-                    help="loose 档详报输出子目录 (默认 <report-subdir>-loose, "
-                         "如 docs/wyckoff-a2m-loose/)")
+                    help="详报输出子目录 (默认 wyckoff-a2m)")
     ap.add_argument("--no-clean", action="store_true",
                     help="不清理 docs/<subdir> 已有 md")
     ap.add_argument("--clean", action="store_true",
@@ -543,8 +531,6 @@ def main():
                     help="--refresh 时, C 类不刷新数据, 只标注状态")
     ap.add_argument("--stale-only", action="store_true",
                     help="只刷新 C 类 (历史留档), 不跑本次命中票的详报")
-    ap.add_argument("--tier", choices=["strict", "loose", "both"], default=DEFAULT_TIER,
-                    help="输出档位: strict(只市值前10%) / loose(只其余) / both(两档都出, 默认)")
     ap.add_argument("--exclude-loss", action="store_true", default=True,
                     help="排除亏损股 (PE_TTM 算不出) — 公共前置, 默认 True")
     ap.add_argument("--include-loss", action="store_true",
@@ -589,8 +575,6 @@ def main():
     elif args.industry_pos_rank is not None:
         tier_thr["industry_pos_pctile"] = 0.0
     args.tier_thr = tier_thr
-    if args.loose_report_subdir is None:
-        args.loose_report_subdir = f"{args.report_subdir}-loose"
     if args.with_finance:
         print("⚠️  --with-finance 已废弃: 亏损股现在是公共前置默认就剔 "
               "(想保留亏损股用 --include-loss)")
@@ -736,7 +720,7 @@ def main():
     #   (原来升序, 配「转变天数」表头读起来是「最旧的在前」, 实际 trans_idx 越大越新鲜)
     hits.sort(key=lambda x: (-x['trans_idx'], x['code']))
 
-    # ── 分档: strict (行业内市值名次 ≤ N) vs loose (其余, 两档互斥) ──
+    # ── 入选筛选: 行业内市值名次 ≤ N (2026-12-03 去掉 loose 档, 只留 strict 一档) ──
     #   2026-11-12 换口径: 原来的 PE/质量/杠杆 三闸整档作废, 改用**市值位置**
     #   2026-11-13 再换: 分位 → **名次** (用户: 「strict 只看行业前三名」)
     thr = args.tier_thr
@@ -747,13 +731,13 @@ def main():
         rank_thr = thr.get("industry_pos_rank", 0)
         pctile_thr = thr.get("industry_pos_pctile", 0)
 
-        strict_hits, loose_hits = [], []
+        picked_hits, not_picked_hits = [], []
         n_no_pos = 0
         for h in hits:
             pos = ind_pos.get(h['code'])
             h['ind_pos'] = pos
             if not pos:
-                ok = False              # 判定不了位置 (不在成分表 / 窗口末日没市值) → 不能算 strict
+                ok = False              # 判定不了位置 (不在成分表 / 窗口末日没市值) → 不入选
                 n_no_pos += 1
             elif rank_thr > 0:
                 ok = _is_industry_leader(pos, rank_thr)   # 总市值名次 + 流通市值名次 都要 ≤ N
@@ -761,9 +745,9 @@ def main():
                 ok = pos["market_value_percentile"] <= pctile_thr
             else:
                 ok = True               # 两个门槛都是 0 → 不限 → 有位置信息的全进
-            (strict_hits if ok else loose_hits).append(h)
+            (picked_hits if ok else not_picked_hits).append(h)
 
-        # PE 列回填 (两档都显示 PE / PE_TTM —— 只展示, 不参与分档)
+        # PE 列回填 (只展示, 不参与入选判定)
         _, pe_map = DataStore.filter_codes_by_finance(hit_codes_list, pe_max=500.0)
         for h in hits:
             info = pe_map.get(h['code'])
@@ -777,37 +761,31 @@ def main():
             thr_desc = f"行业市值分位 ≤ {pctile_thr:g}%"
         else:
             thr_desc = "不限"
-        print(f"\n=== 分档: strict {len(strict_hits)} 只 / loose {len(loose_hits)} 只 "
-              f"(共 {len(hits)} 命中, {thr_desc} → strict)"
+        print(f"\n=== 入选: {len(picked_hits)} 只 (V13 命中 {len(hits)} 只, "
+              f"{thr_desc} → 行业地位不达标 {len(not_picked_hits)} 只不入选)"
               f"{f', {n_no_pos} 只判定不了行业位置' if n_no_pos else ''}) ===\n")
     else:
-        strict_hits, loose_hits = [], []
+        picked_hits, not_picked_hits = [], []
 
-    # --tier 决定输出哪档 (both = 全出)
-    tier_hits = {"strict": strict_hits, "loose": loose_hits,
-                 "both": strict_hits + loose_hits}[args.tier]
-    strict_hit_codes = {r['code'] for r in strict_hits}
-    loose_hit_codes = {r['code'] for r in loose_hits}
+    picked_codes = {r['code'] for r in picked_hits}
 
     sub_dir = Path(f"docs/{args.report_subdir}")
-    sub_dir_loose = Path(f"docs/{args.loose_report_subdir}")
     existing = _scan_existing_reports(sub_dir)
-    existing_loose = _scan_existing_reports(sub_dir_loose)
     hit_codes = {r['code'] for r in hits}
 
-    # ── strict 目录「门槛不符」的清退 (2026-11-13 用户: 「下面不符合的就 移走」) ──
-    #   strict 目录 = 「命中 A→M 且行业市值名次 ≤ N」的票。
+    # ── 详报目录「门槛不符」的清退 (2026-11-13 用户: 「下面不符合的就 移走」) ──
+    #   详报目录 = 「命中 A→M 且行业市值名次 ≤ N」的票。
     #   目录里可能有两类「不再符合」的票:
-    #     ① 本次命中但落 loose → 后面「换档迁移」会处理 (删 strict 副本)
+    #     ① 本次命中但行业名次不达标 → 移走 (2026-12-03 去掉 loose 档, 不再另开目录)
     #     ② 本次没命中 (历史留档) → 靠**旧口径**留在目录里的, 行业名次已超门槛 → 移走
-    #   只清 ②, 且只清「名次超门槛」的 —— 「名次仍在前 N 但本次没命中 A→M」的票保留留档
+    #   只清「名次超门槛」的 —— 「名次仍在前 N 但本次没命中 A→M」的票保留留档
     #   (它们仍符合门槛, 只是这次没启动, 是复盘素材)。
     expel_codes: set[str] = set()
     _exp_pos_all: dict = {}
     _rank_gate = args.tier_thr.get("industry_pos_rank", 0)
     if _rank_gate > 0 and existing:
         from tools.analysis.industry_position import compute_industry_market_cap_ranks
-        _ex_codes = [c for c in existing if c not in strict_hit_codes]
+        _ex_codes = [c for c in existing if c not in picked_codes]
         if _ex_codes:
             _ex_pos = compute_industry_market_cap_ranks(_ex_codes)
             for _c in _ex_codes:
@@ -824,7 +802,8 @@ def main():
     except Exception:
         last_trade_date = hits[0]['last_date'] if hits else 'N/A'
     lines.append(f"> 数据日期: {last_trade_date} (lookback={args.lookback} 根 K 线)")
-    lines.append(f"> 命中: {len(hits)} 只 / {len(codes)} ({len(hits)/len(codes)*100:.1f}%)")
+    lines.append(f"> V13 命中: {len(hits)} 只 / {len(codes)} ({len(hits)/len(codes)*100:.1f}%) · "
+                 f"入选 (行业地位门槛后): {len(picked_hits)} 只")
     lines.append(f"> 扫描耗时: {elapsed:.1f}s ("
                  + (f"{max(0, args.scan_workers)} 进程并行 (mp.spawn)" if max(0, args.scan_workers) > 0
                     else "单进程顺序") + ")")
@@ -841,19 +820,19 @@ def main():
     _pct_thr = _thr.get("industry_pos_pctile", 0)
     if _rank_thr > 0:
         _thr_label = f"行业内总市值名次 ≤ {_rank_thr:g} 且 流通市值名次 ≤ {_rank_thr:g}"
-        _thr_desc = f"ON ({_thr_label}, 即两个市值口径都在行业前 {_rank_thr:g} 名 → strict)"
+        _thr_desc = f"ON ({_thr_label}, 即两个市值口径都在行业前 {_rank_thr:g} 名 → 入选)"
     elif _pct_thr > 0:
         _thr_label = f"行业内市值分位 ≤ {_pct_thr:g}%"
-        _thr_desc = f"ON ({_thr_label} → strict)"
+        _thr_desc = f"ON ({_thr_label} → 入选)"
     else:
         _thr_label = "不限"
         _thr_desc = "OFF (不限)"
     lines.append(f"| ① exclude-st (公共前置) | {'ON (排除 ST/*ST)' if (args.exclude_st and not args.include_st) else 'OFF'} |")
     lines.append(f"| ② exclude-loss (公共前置) | {'ON (剔亏损股 PE_TTM 缺失)' if (args.exclude_loss and not args.include_loss) else 'OFF'} |")
     lines.append(f"| ③ exclude-stale (公共前置) | {'ON (剔数据陈旧: 最后K线落后 > ' + str(STALE_MAX_DAYS) + ' 交易日 = 退市/长期停牌)' if (args.exclude_stale and not args.include_stale) else 'OFF'} |")
-    lines.append(f"| ④ 行业市值位置 (strict 门槛) | {_thr_desc} |")
+    lines.append(f"| ④ 行业市值位置 (入选门槛) | {_thr_desc} |")
     lines.append(f"| ⑤ 行业位置口径 | SW2021 **三级**行业 · 总市值 + 流通市值 双排名 · 窗口 120 交易日 (同报告 🏆行业地位) |")
-    lines.append(f"| 输出档位 | {args.tier} ({'两档都出' if args.tier == 'both' else ('只 strict' if args.tier == 'strict' else '只 loose')}) |")
+    lines.append(f"| 输出档位 | 只出 strict 一档 (2026-12-03 用户定调: 去掉 loose) |")
     lines.append(f"| V13 严判 | 当前 M + 最近 40 根 M 占比<10% + 转折在 lookback 根内 + 单日涨跌<20% + K线≥11根 |")
     lines.append("")
 
@@ -863,19 +842,17 @@ def main():
     for idx, (step_name, params, before_n, after_n) in enumerate(funnel):
         lines.append(f"| {step_name} | {params or '—'} | — | {before_n} → {after_n} | {after_n} |")
     lines.append(f"| **A→M 命中** | V13 严判 | lookback={args.lookback} | {len(codes)} → {len(hits)} | **{len(hits)}** |")
-    lines.append(f"| ├ strict 档 | {_thr_label} | — | {len(hits)} → {len(strict_hits)} | **{len(strict_hits)}** |")
-    lines.append(f"| └ loose 档 | 命中但市值位置不够 (行业位置见下表) | — | {len(hits)} → {len(loose_hits)} | **{len(loose_hits)}** |\n")
+    lines.append(f"| **入选 (出详报)** | {_thr_label} | — | {len(hits)} → {len(picked_hits)} | **{len(picked_hits)}** |")
+    lines.append(f"| └ 行业地位不达标 (不出详报) | — | — | {len(hits)} → {len(not_picked_hits)} | {len(not_picked_hits)} |\n")
 
-    if args.refresh and (existing or existing_loose):
+    if args.refresh and existing:
         # ⚠️ 2026-11-16 修: 排除本次「门槛清退」的票 —— 它们会被移到回收站,
         #   留在留档表里 = md 列了目录里根本不存在的文件 (幻影行)。
         #   (清退名单另见下方「## 门槛清退」段, 信息不丢)
         std_stale = sorted(c for c in existing
-                           if c not in strict_hit_codes and c not in loose_hit_codes
+                           if c not in picked_codes
                            and c not in expel_codes)
-        loose_stale = sorted(c for c in existing_loose
-                             if c not in loose_hit_codes and c not in strict_hit_codes)
-        if std_stale or loose_stale:
+        if std_stale:
             lines.append("## 历史留档 (曾命中, 本次未命中)\n")
             lines.append(f"> 目录里有但本次扫描没命中的票 —— 可能威科夫阶段已离开 Markup, 或已跌出 A→M 命中集。")
             lines.append(f"> `--refresh` 下这些票的详报**会一并刷新到最新交易日**, 文件头标 ⚠️。\n")
@@ -883,30 +860,35 @@ def main():
             lines.append("|---|---|---|---|")
             for c in std_stale:
                 lines.append(f"| `docs/{args.report_subdir}/` | `{c}` | {existing[c]['name']} | ⚠️ 本次未命中 (留档) |")
-            for c in loose_stale:
-                lines.append(f"| `docs/{args.loose_report_subdir}/` | `{c}` | {existing_loose[c]['name']} | ⚠️ 本次未命中 (留档) |")
             lines.append("")
 
-    if hits:
-        lines.append("## 命中清单\n")
+    if picked_hits:
+        lines.append("## 命中清单 (入选)\n")
         _hdr = ("| 转变距今 | 代码 | 名称 | 行业 | 转变日 | 转变价 | 当前价 | 涨幅% | "
                 "行业位置 (总市值/流通市值 名次) | PE | PE_TTM | 阶段序列 |")
         _sep = "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
-        if args.tier in ("strict", "both"):
-            lines.append(f"### strict 档 ({len(strict_hits)} 只) — {_thr_label}\n")
-            lines.append(_hdr)
-            lines.append(_sep)
-            for r in strict_hits:
-                lines.append(_hit_row(r, basic, args))
-            lines.append("")
-        if args.tier in ("loose", "both"):
-            lines.append(f"### loose 档 ({len(loose_hits)} 只) — 命中 A→M 但不满足 strict 门槛 ({_thr_label})\n")
-            lines.append(f"> 详报目录: `docs/{args.loose_report_subdir}/` (strict 档在 `docs/{args.report_subdir}/`)\n")
-            lines.append(_hdr)
-            lines.append(_sep)
-            for r in loose_hits:
-                lines.append(_hit_row(r, basic, args))
-            lines.append("")
+        lines.append(f"### 入选 ({len(picked_hits)} 只) — {_thr_label}\n")
+        lines.append(f"> 详报目录: `docs/{args.report_subdir}/` · "
+                     f"另有 {len(not_picked_hits)} 只命中但行业地位不达标, 不出详报\n")
+        lines.append(_hdr)
+        lines.append(_sep)
+        for r in picked_hits:
+            lines.append(_hit_row(r, basic, args))
+        lines.append("")
+
+    # ── 2026-12-03 去掉 loose 档: 旧 loose 目录整体移到回收站 ──
+    #   loose 档 = 命中 A→M 但行业地位不达标 → 现在只报数, 不再出详报。
+    #   走 safe_delete → 回收站, 可恢复 —— 不是不可逆删除。
+    #   ⚠️ 放在 step 2 之前 —— step 2 无任务时会 early return, 放后面就漏掉清理。
+    from tools.storage.safe_fs import safe_delete
+    _loose_dir = Path(f"docs/{args.report_subdir}-loose")
+    _moved = 0
+    if _loose_dir.exists():
+        for _p in _loose_dir.glob("analyze-*.md"):
+            if safe_delete(_p, reason="A→M loose 档已移除 (2026-12-03 用户定调: 只要 strict 一档)"):
+                _moved += 1
+        print(f"  ♻️  loose 档已移除: {_moved} 份旧详报已移到回收站 "
+              f"(docs/{args.report_subdir}-loose/)")
 
     out_path = Path(args.output)
     # ⚠️ 2026-11-23 修 BUG (flag 失效): 原来 `args.no_write_md` → `args.write_md = False`
@@ -953,95 +935,56 @@ def main():
                 tasks.append((code, nm, subdir, "hit", note))
 
         if not args.stale_only:
-            _add_hits(strict_hits, args.report_subdir)
-            _add_hits(loose_hits, args.loose_report_subdir)
+            _add_hits(picked_hits, args.report_subdir)
 
-        # 历史留档: 两个目录各自算 (graduated 的票 —— 从 loose 升到 strict ——
-        # 在 loose 目录标 stale 说明"已升入 strict 档", 不算漏)
-        # 两个目录的票集合互斥: loose 命中的票不在 strict 目录留档, 反之亦然
+        # 历史留档: 目录里有但本次没命中的票 → 刷新数据 + 标 ⚠️ (复盘素材)
         # ⚠️ 2026-11-13: 门槛不符的票 (expel_codes) **不进留档任务** —— 它们要被移走,
         #   不是"留档刷新"。
         stale_list = [c for c in existing
-                      if c not in strict_hit_codes and c not in loose_hit_codes
+                      if c not in picked_codes
                       and c not in expel_codes]
-        stale_list_loose = [c for c in existing_loose if c not in loose_hit_codes and c not in strict_hit_codes]
         if not args.keep_stale:
             for code in stale_list:
                 nm = existing[code]["name"]
                 tasks.append((code, nm, args.report_subdir, "stale", ""))
-            for code in stale_list_loose:
-                nm = existing_loose[code]["name"]
-                note = "已升入 strict 档" if code in strict_hit_codes else ""
-                tasks.append((code, nm, args.loose_report_subdir, "stale", note))
         n_hit_tasks = len([t for t in tasks if t[3] == "hit"])
         n_stale_tasks = len([t for t in tasks if t[3] == "stale"])
         print(f"\n=== step 2 [--refresh]: 刷新/生成详报 ===")
-        print(f"  strict 档 → docs/{args.report_subdir}/")
-        print(f"  loose 档    → docs/{args.loose_report_subdir}/")
-        print(f"  A. 本次命中 (刷新+生成): {n_hit_tasks} 只 "
-              f"(strict {len(strict_hit_codes)} + loose {len(loose_hit_codes)})")
+        print(f"  详报目录 → docs/{args.report_subdir}/")
+        print(f"  A. 本次入选 (刷新+生成): {n_hit_tasks} 只 "
+              f"(行业地位门槛后 {len(picked_codes)} 只入选)")
         print(f"  C. 历史留档 (本次未命中): {n_stale_tasks} 只"
               + ("  [已跳过刷新, 只标注]" if args.keep_stale else "  [会刷新数据]"))
-        print(f"  strict 目录现有: {len(existing)} 份 → 跑完预计: "
-              f"{len(existing) + len(strict_hit_codes - set(existing))} 份")
-        print(f"  loose 目录现有: {len(existing_loose)} 份 → 跑完预计: "
-              f"{len(existing_loose) + len(loose_hit_codes - set(existing_loose))} 份")
+        print(f"  目录现有: {len(existing)} 份 → 跑完预计: "
+              f"{len(existing) + len(picked_codes - set(existing))} 份")
         if not tasks:
             print("  无任务可跑")
             return
-    elif args.full_report and hits:
-        target_hits = tier_hits[:args.report_top] if args.report_top > 0 else tier_hits
+    elif args.full_report and picked_hits:
+        target_hits = picked_hits[:args.report_top] if args.report_top > 0 else picked_hits
         if args.clean and not args.no_clean:
             from tools.storage.safe_fs import safe_delete
-            for _d, _sub in ((sub_dir, args.report_subdir),
-                             (sub_dir_loose, args.loose_report_subdir)):
-                if not _d.exists():
-                    continue
-                for p in _d.glob("analyze-*.md"):
-                    safe_delete(p, reason=f"--clean a2m {_sub}")
-                print(f"  ⚠️ 清空旧 md: {_sub}/ (--clean 显式指定, 已移到回收站)")
+            if sub_dir.exists():
+                for p in sub_dir.glob("analyze-*.md"):
+                    safe_delete(p, reason=f"--clean a2m {args.report_subdir}")
+                print(f"  ⚠️ 清空旧 md: {args.report_subdir}/ (--clean 显式指定, 已移到回收站)")
             print(f"\n=== step 2: 跑 /t-analyze 详报 ({len(target_hits)} 只) ===")
         else:
             print(f"\n=== step 2: 跑 /t-analyze 详报 ({len(target_hits)} 只) ===")
-            print(f"  strict 档 → docs/{args.report_subdir}/")
-            print(f"  loose 档    → docs/{args.loose_report_subdir}/")
+            print(f"  详报目录 → docs/{args.report_subdir}/")
             if args.clean:
                 print(f"  子目录不存在, 无需清空")
             elif args.no_clean:
                 print(f"  --no-clean: 保留历史详报")
             else:
                 print(f"  保留历史详报 (默认不清理, 加 --clean 才清空)")
-        def _dir_of(r):
-            # 档位归属 = 分档结果 (strict_hit_codes), 不用 'miss' 字段
-            # (原「差在哪」机制 2026-11-12 已随财务三闸一起作废)
-            return (args.report_subdir if r['code'] in strict_hit_codes
-                    else args.loose_report_subdir)
-        tasks = [(r['code'], basic.get(r['code'], (r['code'], "—"))[0], _dir_of(r))
+        tasks = [(r['code'], basic.get(r['code'], (r['code'], "—"))[0], args.report_subdir)
                  for r in target_hits]
     else:
         tasks = []
 
-    # ── 档位迁移清理 ──
-    # 一只票换档 (strict ↔ loose) 时, 旧目录里那份副本要挪走,
-    # 否则同一票会在两个目录各留一份 (详报内容一样, 但档位标注不同)。
-    from tools.storage.safe_fs import safe_delete
-    _moved = 0
-    for _c in loose_hit_codes:
-        _old = existing.get(_c)
-        if _old and _old["path"].exists():
-            if safe_delete(_old["path"], reason="A→M 换档 → loose 目录"):
-                _moved += 1
-    for _c in strict_hit_codes:
-        _old = existing_loose.get(_c)
-        if _old and _old["path"].exists():
-            if safe_delete(_old["path"], reason="A→M 换档 → strict 目录"):
-                _moved += 1
-    if _moved:
-        print(f"  ♻️  换档迁移: {_moved} 份旧副本已移到回收站 "
-              f"(loose {len(loose_hit_codes)} / strict {len(strict_hit_codes)})")
-
-    # ── strict 目录「门槛不符」清退 (2026-11-13 用户: 「下面不符合的就 移走」) ──
-    #   strict 目录只保留「符合 strict 门槛」的票。名次已超门槛的历史留档票 → 移走。
+    # ── 详报目录「门槛不符」清退 (2026-11-13 用户: 「下面不符合的就 移走」) ──
+    #   详报目录只保留「符合入选门槛」的票。名次已超门槛的历史留档票 → 移走。
     #   (走 safe_delete → 回收站, 可恢复 —— 不是不可逆删除)
     if expel_codes:
         _expelled = 0
